@@ -1,6 +1,4 @@
-//! Shared kernel mux mechanics: single `ChannelState` machine, typed `ExecError`,
-//! bounded client queues, single-socket session binding, collector registration,
-//! stdin parent repair, and legacy WebSocket framing.
+//! Shared kernel mux mechanics: single `ChannelState` machine, typed `ExecError`, bounded client queues, single-socket session binding, collector registration, stdin parent repair, and legacy WebSocket framing.
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -66,8 +64,7 @@ impl ClientQueue {
     fn close(&self) { self.closed.notify_one(); }
 }
 
-/// Physical socket registry: exactly one queue per physical socket (so broadcasts and `n_attached`
-/// never double-count), with each socket owning at most one session routing key.
+/// Physical socket registry: exactly one queue per physical socket (so broadcasts and `n_attached` never double-count), with each socket owning at most one session routing key.
 #[derive(Default)]
 struct Clients { sockets: HashMap<u64, Arc<ClientQueue>>, by_session: HashMap<String, u64>, session_of: HashMap<u64, String>, next_id: u64 }
 
@@ -83,8 +80,7 @@ impl Clients {
     }
 }
 
-/// A request in flight. Yields the request's iopub output and its `input_request`s until both
-/// its parented shell `execute_reply` and parented `idle` status arrive.
+/// A request in flight. Yields the request's iopub output and its `input_request`s until both its parented shell `execute_reply` and parented `idle` status arrive.
 pub struct Running {
     pub msg_id: String, rx: mpsc::UnboundedReceiver<Result<Msg, ExecError>>, core: Arc<MuxCore>, session_id: String, idle: bool, replied: bool, done: bool
 }
@@ -123,8 +119,7 @@ impl Running {
         None
     }
 
-    /// Collect messages accepted by `keep` until execution completes, bounding retained text to
-    /// `aihist::output::TEXT_MAX` while continuing to drain messages to completion.
+    /// Collect messages accepted by `keep` until execution completes, bounding retained text to `aihist::output::TEXT_MAX` while continuing to drain messages to completion.
     pub async fn collect(&mut self, mut keep: impl FnMut(&Msg) -> bool) -> Result<Vec<Msg>, ExecError> {
         let mut buf = BoundedOutputs::default();
         while let Some(msg) = self.next().await { let msg = msg?; if keep(&msg) { buf.push(msg); } }
@@ -278,8 +273,7 @@ impl BoundedOutputs {
     }
 }
 
-/// Shared kernel communication mechanics: single `ChannelState`, bounded client queues, collectors,
-/// stdin repair, active execution tracking, kernel_info metadata, activity timestamp, and pump tasks.
+/// Shared kernel communication mechanics: single `ChannelState`, bounded client queues, collectors, stdin repair, active execution tracking, kernel_info metadata, activity timestamp, and pump tasks.
 pub struct MuxCore {
     pub kid: String, pub session: Session, qmax: usize, state: Mutex<ChannelState>, clients: Mutex<Clients>,
     pending_stdin: Mutex<HashMap<String, VecDeque<Map<String, Value>>>>, collectors: Mutex<HashMap<String, mpsc::UnboundedSender<Result<Msg, ExecError>>>>,
@@ -322,13 +316,11 @@ impl MuxCore {
     pub fn notified_idle(&self) -> tokio::sync::futures::Notified<'_> { self.idle_notify.notified() }
     pub fn busy(&self) -> bool { !self.active.lock().unwrap().is_empty() }
 
-    /// Single transition point for channel and admission state. Clears active executions, fails
-    /// in-flight collectors, and closes displaced channels when they become unavailable.
+    /// Single transition point for channel and admission state. Clears active executions, fails in-flight collectors, and closes displaced channels when they become unavailable.
     ///
     /// Returns `false` if:
     /// - `ChannelLost` is ignored because the kernel is not currently `Ready` or `Initializing(Some)`, or
-    /// - `Ready(ch)` does not match the current `Initializing(Some(cur))` channel set (preventing
-    ///   startup from erasing an early `ChannelLost` or `Dead` transition).
+    /// - `Ready(ch)` does not match the current `Initializing(Some(cur))` channel set (preventing startup from erasing an early `ChannelLost` or `Dead` transition).
     pub fn transition(&self, next: ChannelState) -> bool {
         let (fail_err, close_ch) = {
             let mut st = self.state.lock().unwrap();
@@ -449,8 +441,7 @@ impl MuxCore {
 
     pub fn n_attached(&self) -> usize { self.clients.lock().unwrap().sockets.len() }
 
-    /// Register one physical WebSocket connection. When `query_sid` is present, it binds the
-    /// connection's session immediately (displacing any prior socket using that same session id).
+    /// Register one physical WebSocket connection. When `query_sid` is present, it binds the connection's session immediately (displacing any prior socket using that same session id).
     fn add_client(&self, query_sid: Option<&str>) -> (u64, Arc<ClientQueue>, mpsc::Receiver<Message>) {
         let (tx, rx) = mpsc::channel(self.qmax);
         let cq = Arc::new(ClientQueue { tx, closed: Notify::new() });
@@ -466,9 +457,7 @@ impl MuxCore {
         (conn_id, cq, rx)
     }
 
-    /// Verify `conn_id` is still live and resolve its session routing key.
-    /// Rejects any non-empty `wire_sid` conflicting with an already-bound session (whether from
-    /// `?session_id=` or an earlier frame), and rejects frames with neither query nor header session.
+    /// Verify `conn_id` is still live and resolve its session routing key. Rejects any non-empty `wire_sid` conflicting with an already-bound session (whether from `?session_id=` or an earlier frame), and rejects frames with neither query nor header session.
     fn resolve_client_session(&self, conn_id: u64, wire_sid: Option<&str>) -> Result<String, SessionError> {
         let mut c = self.clients.lock().unwrap();
         if !c.sockets.contains_key(&conn_id) { return Err(SessionError::Disconnected); }
@@ -508,8 +497,7 @@ impl MuxCore {
 
     pub fn broadcast(&self, msg: &Msg) { let frame = to_frame(msg); for cq in self.clients.lock().unwrap().sockets.values() { cq.put_frame(frame.clone()); } }
 
-    /// Route parented iopub directly to its owning collector (and broadcast unparented/global
-    /// status to all collectors), while always broadcasting to attached WebSocket frontends.
+    /// Route parented iopub directly to its owning collector (and broadcast unparented/global status to all collectors), while always broadcasting to attached WebSocket frontends.
     pub fn relay_iopub(&self, msg: &Msg) {
         if let Some(sid) = msg.parent_session() {
             let mut cols = self.collectors.lock().unwrap();
@@ -554,8 +542,7 @@ impl MuxCore {
         self.relay_iopub(&idle);
     }
 
-    /// Reject an `execute_request` during restart or unavailability with a standard Jupyter
-    /// `execute_reply` error and parented `idle` completion status.
+    /// Reject an `execute_request` during restart or unavailability with a standard Jupyter `execute_reply` error and parented `idle` completion status.
     pub fn reject_execute(&self, session_id: &str, request: &Msg, err: &ExecError) {
         self.reject_execute_with(session_id, request, err.ename(), &err.to_string(), false, |_| {});
     }
@@ -599,8 +586,7 @@ impl MuxCore {
         result
     }
 
-    /// Repair a parentless `input_reply` from `pending_stdin`, or consume a matching pending entry when
-    /// the client already supplied `parent_header.msg_id`.
+    /// Repair a parentless `input_reply` from `pending_stdin`, or consume a matching pending entry when the client already supplied `parent_header.msg_id`.
     fn repair_stdin(&self, session_id: &str, msg: &mut Msg) {
         if msg.channel != "stdin" { return; }
         let mut map = self.pending_stdin.lock().unwrap();
@@ -657,8 +643,7 @@ impl MuxCore {
     }
 }
 
-/// Run a WebSocket connection against `core`, registering its outgoing queue before invoking
-/// `on_connected`, decoding legacy frames, enforcing session binding, and invoking `on_msg`.
+/// Run a WebSocket connection against `core`, registering its outgoing queue before invoking `on_connected`, decoding legacy frames, enforcing session binding, and invoking `on_msg`.
 pub async fn serve_ws_with<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_sid: Option<String>, on_connected: impl FnOnce(), mut on_msg: F) where
     F: FnMut(String, Msg) -> Fut, Fut: Future<Output = Result<(), String>> {
     let (mut sink, mut stream) = socket.split();

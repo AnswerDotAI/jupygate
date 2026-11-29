@@ -1,6 +1,4 @@
-//! Terminals: gateway-hosted ptys, siblings of kernels. REST + a terminado-compatible websocket
-//! at `/terminals/websocket/{name}`, over ptymini's Rust core.
-//! Text frames carry JSON arrays: `setup`, `stdout`, `gap`, `disconnect` out; `stdin`, `set_size` in.
+//! Terminals: gateway-hosted ptys, siblings of kernels. REST + a terminado-compatible websocket at `/terminals/websocket/{name}`, over ptymini's Rust core. Text frames carry JSON arrays: `setup`, `stdout`, `gap`, `disconnect` out; `stdin`, `set_size` in.
 
 use crate::api::Body;
 use crate::paths;
@@ -23,8 +21,7 @@ pub struct TermModel { pub name: String, pub alive: bool, pub last_activity: Str
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct TermBinding { pub path: Option<String>, pub scope: Option<String> }
 
-/// One pty session: the core's change hook wakes a tokio `watch` channel, which is the
-/// whole asyncio bridge - no event loop machinery crosses the thread boundary.
+/// One pty session: the core's change hook wakes a tokio `watch` channel, which is the whole asyncio bridge - no event loop machinery crosses the thread boundary.
 pub struct TermSession {
     pub name: String,
     pub core: PtyCore,
@@ -111,16 +108,14 @@ impl Terminals {
         terms
     }
 
-    /// Get a live session by `name`, or start a new one with the supplied `env`, `appendenv`, and `cwd`.
-    /// Exited sessions are removed automatically. Auto names count up and are never reused.
+    /// Get a live session by `name`, or start a new one with the supplied `env`, `appendenv`, and `cwd`. Exited sessions are removed automatically. Auto names count up and are never reused.
     pub fn create(&self, body: TermCreateBody) -> std::io::Result<Arc<TermSession>> {
         let mut terms = self.lock_live();
         if let Some(name) = body.name.as_deref() && let Some(t) = terms.get(name) { return Ok(t.clone()); }
         self.spawn_locked(&mut terms, body, TermBinding::default())
     }
 
-    /// Atomically reuse a live terminal matching `(binding.path, binding.scope)` or `(name, binding.scope)`,
-    /// reject a cross-scope name collision with 409, or invoke `build` and spawn a bound terminal.
+    /// Atomically reuse a live terminal matching `(binding.path, binding.scope)` or `(name, binding.scope)`, reject a cross-scope name collision with 409, or invoke `build` and spawn a bound terminal.
     pub fn create_bound(
         &self, name: Option<&str>, binding: TermBinding, build: impl FnOnce() -> Result<TermCreateBody, (StatusCode, String)>
     ) -> Result<Arc<TermSession>, (StatusCode, String)> {
@@ -190,8 +185,7 @@ async fn channel(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<cra
     ws.on_upgrade(move |socket| client_session(socket, t))
 }
 
-/// Incrementally decode UTF-8 bytes, holding an incomplete trailing sequence in `carry` until more
-/// bytes arrive (or replacing it with U+FFFD when `flush` is true).
+/// Incrementally decode UTF-8 bytes, holding an incomplete trailing sequence in `carry` until more bytes arrive (or replacing it with U+FFFD when `flush` is true).
 fn decode_utf8(carry: &mut Vec<u8>, chunk: &[u8], flush: bool) -> String {
     carry.extend_from_slice(chunk);
     let mut out = String::new();

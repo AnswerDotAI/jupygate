@@ -1,5 +1,4 @@
-//! Kernelspecs: the `kernels/<name>/kernel.json` directories on Jupyter's search path.
-//! Discovery and interpreter resolution are shared with `kernmini`.
+//! Kernelspecs: the `kernels/<name>/kernel.json` directories on Jupyter's search path. Discovery and interpreter resolution are shared with `kernmini`.
 
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;

@@ -31,8 +31,7 @@ pub fn decode_bytes(content: &str, format: Option<&str>) -> Result<Vec<u8>, Stri
     }
 }
 
-/// Write via a hidden sibling temp file, capture its metadata from the open file handle before
-/// rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
+/// Write via a hidden sibling temp file, capture its metadata from the open file handle before rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
     use std::io::Write;
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
@@ -345,8 +344,7 @@ pub fn rename_disk(root: &Path, old_rel: &str, new_rel: &str) -> Result<Contents
     stat_model(root, &new_abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "renamed file disappeared".into()))
 }
 
-/// Delete a file, symlink, or empty directory on disk under `root`.
-/// Validates the parent directory stays inside canonical `root` so symlink entries themselves can be deleted safely.
+/// Delete a file, symlink, or empty directory on disk under `root`. Validates the parent directory stays inside canonical `root` so symlink entries themselves can be deleted safely.
 pub fn delete_disk(root: &Path, rel: &str) -> Result<(), (StatusCode, String)> {
     let rel = clean_rel(rel);
     let abs = paths::resolve(root, &rel).map_err(|e| (StatusCode::BAD_REQUEST, e))?;

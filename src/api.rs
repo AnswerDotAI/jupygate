@@ -1,6 +1,4 @@
-//! The typed edge of the API: the error shape, JSON-message-preserving extractors, and query
-//! structs shared across modules. Endpoint-specific request and response types live beside
-//! their handlers; everything here is what more than one module needs.
+//! The typed edge of the API: the error shape, JSON-message-preserving extractors, and query structs shared across modules. Endpoint-specific request and response types live beside their handlers; everything here is what more than one module needs.
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -15,8 +13,7 @@ pub fn err(code: StatusCode, msg: &str) -> Response { (code, Json(ErrMsg { messa
 #[derive(Serialize, JsonSchema)]
 pub struct ErrMsg { pub message: String }
 
-/// A JSON request body, deserialized into `T`. An absent body reads as `{}`, so required
-/// fields report themselves; errors answer in the `ErrMsg` shape.
+/// A JSON request body, deserialized into `T`. An absent body reads as `{}`, so required fields report themselves; errors answer in the `ErrMsg` shape.
 pub struct Body<T>(pub T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {

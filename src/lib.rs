@@ -1,6 +1,4 @@
-//! jupygate: standalone open-source Jupyter server (contents, sessions, kernels,
-//! kernelspecs, terminals) with a thin MCP layer, structured as reusable building blocks
-//! plus a single static CLI binary.
+//! jupygate: standalone open-source Jupyter server (contents, sessions, kernels, kernelspecs, terminals) with a thin MCP layer, structured as reusable building blocks plus a single static CLI binary.
 
 pub mod api;
 pub mod channels;

@@ -1,14 +1,11 @@
-//! The OpenAPI 3.1 machine contract, generated from the route table. `GET /openapi.json`
-//! serves the public routes, the ones marked `pub` in their route tables. `cargo spec` writes the full document to this repo's `openapi.json`.
-//! Schemas come from the `query()`, `body()`, and `ret()` types the route table declares.
+//! The OpenAPI 3.1 machine contract, generated from the route table. `GET /openapi.json` serves the public routes, the ones marked `pub` in their route tables. `cargo spec` writes the full document to this repo's `openapi.json`. Schemas come from the `query()`, `body()`, and `ret()` types the route table declares.
 use axum::response::Json;
 use schemars::generate::SchemaSettings;
 use schemars::{Schema, SchemaGenerator};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-/// One mounted route, recorded by `routes!` beside its `.route` call. The schema thunks come from
-/// the route table's `query()`, `body()`, and `ret()` annotations; None means the route has none.
+/// One mounted route, recorded by `routes!` beside its `.route` call. The schema thunks come from the route table's `query()`, `body()`, and `ret()` annotations; None means the route has none.
 pub struct Route {
     pub method: &'static str,
     pub path: &'static str,
@@ -46,9 +43,7 @@ impl<S: Clone + Send + Sync + 'static> RouteSet<S> {
     }
 }
 
-/// A module's `routes()` from its route table, returning a `RouteSet` carrying both the router and OpenAPI metadata.
-/// Methods are axum's routing fn names. `pub` marks a public route, which the served spec lists. A route may declare
-/// its request and response types: `pub get "/x" => handler query(XQ) body(XBody) ret(XModel)`.
+/// A module's `routes()` from its route table, returning a `RouteSet` carrying both the router and OpenAPI metadata. Methods are axum's routing fn names. `pub` marks a public route, which the served spec lists. A route may declare its request and response types: `pub get "/x" => handler query(XQ) body(XBody) ret(XModel)`.
 #[macro_export]
 macro_rules! routes {
     ($state:ty; $($v:vis $m:ident $p:literal => $h:ident $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {
@@ -104,9 +99,7 @@ fn deref<'a>(v: &'a Value, defs: &'a Map<String, Value>) -> &'a Value {
     v.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()).and_then(|n| defs.get(n)).unwrap_or(v)
 }
 
-/// The dotted operation id `group.name`: the first concrete path segment after `api` (`gateway` for the
-/// root), then the handler's fn name, a numeric suffix deduplicating a handler mounted at more
-/// than one path.
+/// The dotted operation id `group.name`: the first concrete path segment after `api` (`gateway` for the root), then the handler's fn name, a numeric suffix deduplicating a handler mounted at more than one path.
 fn op_id(path: &str, handler: &str, seen: &mut HashSet<String>) -> String {
     let seg = path.trim_matches('/').split('/').find(|s| !s.is_empty() && *s != "api" && !s.starts_with('{'));
     let group = seg.map_or("gateway".to_string(), |s| s.replace('.', "_"));

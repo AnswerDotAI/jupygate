@@ -179,8 +179,7 @@ pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
     write_res
 }
 
-/// Serve `router` on an already-bound listener (with optional self-signed TLS) until `signal` resolves,
-/// with a bounded graceful drain on both plain HTTP and TLS so child cleanup always runs.
+/// Serve `router` on an already-bound listener (with optional self-signed TLS) until `signal` resolves, with a bounded graceful drain on both plain HTTP and TLS so child cleanup always runs.
 pub async fn serve_router(std_listener: std::net::TcpListener, tls: bool, host: &str, router: Router, signal: impl Future<Output = ()> + Send + 'static) {
     let handle = axum_server::Handle::new();
     let h = handle.clone();

@@ -107,8 +107,7 @@ impl RestartError {
     pub fn into_message(self) -> String { match self { Self::Respawn(s) | Self::Ready(s) => s } }
 }
 
-/// Reusable concrete kernel process lifecycle: launch recipe, optional process handle, phase,
-/// heartbeat health, cancellable deletion token, MCP execution lock, restart lock, and clean teardown.
+/// Reusable concrete kernel process lifecycle: launch recipe, optional process handle, phase, heartbeat health, cancellable deletion token, MCP execution lock, restart lock, and clean teardown.
 pub struct KernelLifecycle {
     pub launch: Launch, proc_: Mutex<Option<KernelProc>>, phase: Mutex<LifecyclePhase>, unresponsive: AtomicBool, deleted: CancellationToken,
     last_beat: Mutex<Option<f64>>, watcher: Mutex<Option<JoinHandle<()>>>, mcp_exec: Mutex<()>, pub restart_lock: Mutex<()>, pub cull_idle: Option<f64>,
@@ -235,8 +234,7 @@ impl KernelLifecycle {
     pub async fn shutdown(&self) { self.shutdown_with(self.core.close()).await; }
 }
 
-/// The beat loop: process death broadcasts `dead`; three missed beats set `unresponsive = true`,
-/// the next echo clears it. Observational only - a kernel becomes dead only when its process exits.
+/// The beat loop: process death broadcasts `dead`; three missed beats set `unresponsive = true`, the next echo clears it. Observational only - a kernel becomes dead only when its process exits.
 async fn watch_lifecycle(lc: Arc<KernelLifecycle>) {
     let mut misses = 0;
     loop {

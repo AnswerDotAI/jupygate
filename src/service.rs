@@ -63,8 +63,7 @@ fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> 
     else { Err(format!("{name} not found: {}", path.display())) }
 }
 
-/// Take `install`'s own options out of `args`. The rest are the server's, passed through with `--root` (default: the
-/// working directory) and `--token-file` made absolute, after `validate` has checked them.
+/// Take `install`'s own options out of `args`. The rest are the server's, passed through with `--root` (default: the working directory) and `--token-file` made absolute, after `validate` has checked them.
 fn parse_install(meta: &ServiceMeta, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<Config> {
     let (mut workdir, mut root, mut env_file, mut token_file, mut server) = (".".to_string(), ".".to_string(), None, None, vec![]);
     let mut args = args.iter();
@@ -104,8 +103,7 @@ pub fn server_command(binary: &Path, config: &Config) -> Vec<String> {
     vec!["/bin/bash".into(), "-lc".into(), command]
 }
 
-/// The service PATH value: the binary's own directory (the venv bin, under a pip install) ahead of `system`,
-/// because launchd and systemd give user services a minimal default and kernels must find python.
+/// The service PATH value: the binary's own directory (the venv bin, under a pip install) ahead of `system`, because launchd and systemd give user services a minimal default and kernels must find python.
 fn path_env(binary: &Path, system: &str) -> String { format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()) }
 
 /// The virtual environment root holding `binary`, when `binary` lives under `<venv>/bin/`.

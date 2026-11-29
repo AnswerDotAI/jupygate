@@ -97,10 +97,7 @@ impl KernelChannels {
     /// Sign and send the message on its own channel.
     pub async fn send(&self, msg: &Msg) -> Result<(), String> { self.sender(&msg.channel).await?.send(msg).await }
 
-    /// One heartbeat ping; true if the kernel echoed in time. The timeout covers the whole
-    /// round trip, connect included: a stopped kernel still completes TCP connects from its
-    /// listen queue and then never speaks, so the greeting can hang, not just the echo.
-    /// Any failure resets the socket.
+    /// One heartbeat ping; true if the kernel echoed in time. The timeout covers the whole round trip, connect included: a stopped kernel still completes TCP connects from its listen queue and then never speaks, so the greeting can hang, not just the echo. Any failure resets the socket.
     pub async fn beat(&self, timeout: Duration) -> bool {
         match time::timeout(timeout, self.beat_once()).await { Ok(true) => true, _ => { *self.hb.lock().await = None; false } }
     }

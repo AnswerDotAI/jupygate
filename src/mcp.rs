@@ -52,8 +52,7 @@ pub trait McpBackend: Send + Sync {
 
     fn create_kernel(&self, req: McpCreate, caller: &Self::Caller) -> impl Future<Output = Result<McpKernel, String>> + Send;
 
-    /// Serialize per-kernel MCP execution, honor `cancel` before submission (without interrupting)
-    /// and during execution (interrupting before releasing the execution lock).
+    /// Serialize per-kernel MCP execution, honor `cancel` before submission (without interrupting) and during execution (interrupting before releasing the execution lock).
     fn execute(
         &self, kid: &str, code: &str, caller: &Self::Caller, cancel: &mut watch::Receiver<bool>) -> impl Future<Output = Result<Vec<Msg>, String>> + Send;
 
@@ -74,8 +73,7 @@ impl McpSession {
     }
 }
 
-/// Per-session kernel-creation defaults, sent by the client as a `jupygate` extension field
-/// in the initialize params. `env` merges over the kernel's inherited environment.
+/// Per-session kernel-creation defaults, sent by the client as a `jupygate` extension field in the initialize params. `env` merges over the kernel's inherited environment.
 #[derive(Default, Clone)]
 struct Defaults { cwd: Option<String>, env: Option<HashMap<String, String>>, startup: Option<String>, quiet: bool }
 
@@ -338,8 +336,7 @@ impl Mcp {
         true
     }
 
-    /// Resolve a lifecycle tool's target kernel ID: explicit selectors list & match; omitted
-    /// selectors read the session's current ID directly without listing unrelated kernels.
+    /// Resolve a lifecycle tool's target kernel ID: explicit selectors list & match; omitted selectors read the session's current ID directly without listing unrelated kernels.
     async fn target_id<B: McpBackend>(&self, backend: &B, sid: &str, selector: Option<&str>) -> Result<String, String> {
         if let Some(sel) = selector { return resolve_kernel(backend, sel, false).await.map(|m| m.id); }
         let kid = self.current(sid).await.ok_or(NO_CURRENT)?;
@@ -356,8 +353,7 @@ impl Mcp {
         match startup_error(&msgs) { Some(err) => Err(err), None => Ok(msgs) }
     }
 
-    /// Create a kernel for `sid`, run MCP session Python startup if configured, record it
-    /// for autoclose, then select it. Returns `(kid, rendered_blocks)`.
+    /// Create a kernel for `sid`, run MCP session Python startup if configured, record it for autoclose, then select it. Returns `(kid, rendered_blocks)`.
     async fn open<B: McpBackend>(
         &self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>, caller: &B::Caller) -> Result<(String, Vec<Value>), String> {
         let d = self.defaults(sid).await;
