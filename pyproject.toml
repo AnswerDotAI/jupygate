@@ -44,5 +44,8 @@ bindings = "bin"
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }]
 
+[tool.fastws]
+dev-profile = "dev"
+
 [tool.fastship]
 branch = "main"

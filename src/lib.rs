@@ -16,8 +16,7 @@ pub mod session;
 pub mod sessions;
 pub mod term;
 
-#[doc(hidden)]
-pub use axum as __axum;
+#[doc(hidden)] pub use axum as __axum;
 
 pub use api::err;
 pub use server::{cull_cutoff, should_cull};

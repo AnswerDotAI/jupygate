@@ -1,15 +1,13 @@
 //! Install and control the gateway as a launchd (macOS) or systemd (Linux) user service.
 
-#[cfg(target_os = "macos")]
-use plist::{Dictionary, Value};
+#[cfg(target_os = "macos")] use plist::{Dictionary, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::process::Stdio;
+#[cfg(target_os = "macos")] use std::process::Stdio;
 
 /// Binary and service identifiers parameterized so both `jupygate` and `rustygate` share this module.
 pub struct ServiceMeta { pub bin: &'static str, pub label: &'static str, pub unit: &'static str, pub description: &'static str, pub log_name: &'static str }

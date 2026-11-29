@@ -24,7 +24,7 @@ bytes = "1"
 futures-util = "0.3"
 aihist = { version = "0.1.11", default-features = false }
 kernmini = ">=0.1.24, <1"
-nix = { version = "0.30", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
 ptymini = ">=0.0.9, <1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -40,8 +40,11 @@ zmtpmini = "0.1.8"
 plist = "1"
 libc = "0.2"
 
-[profile.test]
-inherits = "release"
+[profile.dev]
+incremental = false
+
+[profile.dev.package.jupygate]
+incremental = true
 
 [profile.release]
 lto = false

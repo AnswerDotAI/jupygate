@@ -1,11 +1,8 @@
-#[cfg(target_os = "macos")]
-use jupygate::service::launchd_plist;
+#[cfg(target_os = "macos")] use jupygate::service::launchd_plist;
 use jupygate::service::{Config, JUPYGATE, server_command, systemd_unit};
-#[cfg(target_os = "macos")]
-use plist::Value;
+#[cfg(target_os = "macos")] use plist::Value;
 use std::fs;
-#[cfg(target_os = "macos")]
-use std::io::Cursor;
+#[cfg(target_os = "macos")] use std::io::Cursor;
 use std::path::Path;
 
 #[test]
