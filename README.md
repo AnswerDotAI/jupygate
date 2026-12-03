@@ -10,7 +10,7 @@ Prebuilt wheels cover Linux x86-64, Linux ARM64, and Apple Silicon macOS:
 pip install jupygate
 ```
 
-Installing from the source distribution on other platforms requires a Rust toolchain.
+Standalone binaries (`jupygate-linux-x86_64`, `jupygate-linux-arm64`, `jupygate-macos-arm64`) are also attached to each GitHub Release. Installing from the source distribution on other platforms requires a Rust toolchain.
 
 ## Running
 

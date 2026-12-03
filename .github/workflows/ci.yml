@@ -10,7 +10,10 @@ jobs:
   wheels:
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        include:
+          - {os: ubuntu-latest, binary: jupygate-linux-x86_64}
+          - {os: ubuntu-24.04-arm, binary: jupygate-linux-arm64}
+          - {os: macos-latest, binary: jupygate-macos-arm64}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -25,10 +28,20 @@ jobs:
         with:
           args: --profile dist --out dist ${{ runner.os == 'Linux' && '--zig' || '' }}
           manylinux: '2_31'
+      - name: Extract standalone binary
+        run: |
+          unzip -j -d bin dist/jupygate-*.whl '*.data/scripts/jupygate'
+          mv bin/jupygate "bin/${{ matrix.binary }}"
+          chmod +x "bin/${{ matrix.binary }}"
+          "bin/${{ matrix.binary }}" --help >/dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.os }}
+          path: bin
       - if: matrix.os == 'ubuntu-latest'
         run: cargo package
 
@@ -42,7 +55,7 @@ jobs:
           args: --out dist
       - uses: actions/upload-artifact@v7
         with:
-          name: sdist
+          name: wheels-sdist
           path: dist
 
   publish-crate:
@@ -70,11 +83,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: wheels-*
           path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: bin
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
-          files: dist/*
+          files: |
+            dist/*
+            bin/*
           generate_release_notes: true
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
