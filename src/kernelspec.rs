@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use tokio::task;
 
 use crate::api::err;
@@ -15,11 +16,24 @@ use crate::api::err;
 pub const DEFAULT: &str = "py";
 
 #[derive(Clone, Serialize, JsonSchema)]
-pub struct KernelSpec { pub name: String, pub spec: Value, pub resources: Map<String, Value>, #[serde(skip)] inner: kernmini::KernelSpec }
+pub struct KernelSpec {
+    pub name: String, pub spec: Value, pub resources: Map<String, Value>, #[serde(skip)] inner: kernmini::KernelSpec, #[serde(skip)]
+    py_override: Option<PathBuf>
+}
 
 impl KernelSpec {
+    pub(crate) fn from_inner(inner: kernmini::KernelSpec, py_override: Option<PathBuf>) -> Self {
+        Self { name: inner.name.clone(), spec: inner.spec.clone(), resources: Map::new(), inner, py_override }
+    }
+
     /// The launch command, with `{resource_dir}` filled in and bare `python`/`python3` resolved.
-    pub fn argv(&self) -> Vec<String> { self.inner.argv(None) }
+    pub fn argv(&self) -> Vec<String> {
+        let mut argv = self.inner.argv(None);
+        if let Some(py) = &self.py_override
+            && matches!(self.inner.spec["argv"].as_array().and_then(|a| a.first()).and_then(Value::as_str), Some("python" | "python3"))
+            && let Some(first) = argv.first_mut() { *first = py.to_string_lossy().into_owned(); }
+        argv
+    }
 
     pub fn env(&self) -> Map<String, Value> { self.inner.env() }
 
@@ -29,8 +43,9 @@ impl KernelSpec {
 
 /// Every launchable kernel by name: the first spec of each name along Jupyter's search path. Blocking.
 pub fn load() -> BTreeMap<String, KernelSpec> {
-    kernmini::discover_kernelspecs(None).into_iter()
-        .map(|(k, inner)| (k, KernelSpec { name: inner.name.clone(), spec: inner.spec.clone(), resources: Map::new(), inner })).collect()
+    let mut specs: BTreeMap<_, _> = kernmini::discover_kernelspecs(None).into_iter().map(|(k, inner)| (k, KernelSpec::from_inner(inner, None))).collect();
+    if !specs.contains_key(DEFAULT) && let Some(py) = crate::bootstrap::fallback_py() { specs.insert(DEFAULT.into(), py); }
+    specs
 }
 
 pub async fn specs() -> BTreeMap<String, KernelSpec> { task::spawn_blocking(load).await.expect("kernelspec scan panicked") }

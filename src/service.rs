@@ -201,6 +201,9 @@ fn install(meta: &ServiceMeta, program: &str, args: &[String], validate: impl Fn
     let home = home()?;
     let config = parse_install(meta, args, validate)?;
     if let Some(path) = &config.token_file { ensure_token(path)?; }
+    let no_bootstrap = config.server.iter().any(|a| a == "--no-bootstrap");
+    let root = config.server.windows(2).rev().find(|w| w[0] == "--root").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| config.workdir.clone());
+    crate::bootstrap::ensure(&root, no_bootstrap);
     let binary = executable(meta, program)?;
     let cmd = server_command(&binary, &config);
     let path = service_path(meta, manager, &home);

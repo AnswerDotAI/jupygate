@@ -15,10 +15,10 @@ Installing from the source distribution on other platforms requires a Rust toolc
 ## Running
 
 ```bash
-jupygate [--host H] [--port N] [--port-file PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent]
+jupygate [--host H] [--port N] [--port-file PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent] [--no-bootstrap]
 ```
 
-Defaults are `127.0.0.1`, port `8787`, no authentication, and the current working directory as `--root`. Pass `--port 0 --port-file PATH` to bind an ephemeral port and write the bound port number atomically to `PATH` once listening. When a token is configured, clients authenticate with `Authorization: Bearer T`, `Authorization: token T`, or `?token=T`. `--trust-loopback` lets loopback TCP peers omit the token. `--tls` serves HTTPS and WSS with a self-signed certificate generated at startup. `--exit-with-parent` shuts the gateway down once its parent process exits.
+Defaults are `127.0.0.1`, port `8787`, no authentication, and the current working directory as `--root`. Pass `--port 0 --port-file PATH` to bind an ephemeral port and write the bound port number atomically to `PATH` once listening. When a token is configured, clients authenticate with `Authorization: Bearer T`, `Authorization: token T`, or `?token=T`. `--trust-loopback` lets loopback TCP peers omit the token. `--tls` serves HTTPS and WSS with a self-signed certificate generated at startup. `--exit-with-parent` shuts the gateway down once its parent process exits. When no `py` kernelspec exists on Jupyter paths, `.venv`, or `python3` prefixes, startup bootstraps an isolated `uv` venv in `$XDG_DATA_HOME/jupygate/venv` (default `~/.local/share/jupygate/venv`) with `ipymini` and the core Python tools; pass `--no-bootstrap` to skip it.
 
 ## Running as a service
 
