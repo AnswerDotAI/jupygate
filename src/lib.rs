@@ -1,6 +1,7 @@
 //! jupygate: standalone open-source Jupyter server (contents, sessions, kernels, kernelspecs, terminals) with a thin MCP layer, structured as reusable building blocks plus a single static CLI binary.
 
 pub mod api;
+pub mod bootstrap;
 pub mod channels;
 pub mod contents;
 pub mod gateway;
@@ -37,7 +38,7 @@ use std::process;
 use std::sync::{Arc, OnceLock};
 use term::Terminals;
 
-const USAGE: &str = "usage: jupygate [--host H] [--port N] [--port-file PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent]";
+const USAGE: &str = "usage: jupygate [--host H] [--port N] [--port-file PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent] [--no-bootstrap]";
 
 /// The gateway's own base URL, for its children: set once at bind, read at kernel spawn.
 pub static SELF_URL: OnceLock<String> = OnceLock::new();
@@ -219,6 +220,7 @@ pub async fn main() {
     let o = server::ServerOpts::parse(args, USAGE).unwrap_or_else(|e| { eprintln!("{e}"); process::exit(2) });
     let token = o.load_token().unwrap_or_else(|e| { eprintln!("{e}"); process::exit(2) });
     let root = std::path::absolute(&o.root).expect("absolute served root");
+    bootstrap::ensure(&root, o.no_bootstrap);
     let kernels = Arc::new(Kernels::new(root.clone()));
     let sessions = Arc::new(Sessions::new());
     let terminals = Arc::new(Terminals::new(root.clone()));

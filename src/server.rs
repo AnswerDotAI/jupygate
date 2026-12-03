@@ -20,7 +20,7 @@ use crate::service::{self, ServiceMeta};
 /// Common command-line options shared by `jupygate` and downstream gateways.
 pub struct ServerOpts {
     pub host: String, pub port: u16, pub port_file: Option<PathBuf>, pub token: Option<String>, pub token_file: Option<String>, pub trust_loopback: bool,
-    pub tls: bool, pub root: PathBuf, pub cull_idle: f64, pub exit_with_parent: bool
+    pub tls: bool, pub root: PathBuf, pub cull_idle: f64, pub exit_with_parent: bool, pub no_bootstrap: bool
 }
 
 impl ServerOpts {
@@ -31,7 +31,7 @@ impl ServerOpts {
     ) -> Result<Self, String> {
         let root = env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
         let mut o = Self { host: "127.0.0.1".into(), port: 8787, port_file: None, token: None, token_file: None, trust_loopback: false, tls: false, root,
-            cull_idle: 0.0, exit_with_parent: false };
+            cull_idle: 0.0, exit_with_parent: false, no_bootstrap: false };
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
             if extra(&a, &mut args)? { continue; }
@@ -41,8 +41,8 @@ impl ServerOpts {
                 "--port-file" => o.port_file = Some(val()?.into()), "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?),
                 "--trust-loopback" => o.trust_loopback = true, "--tls" => o.tls = true, "--root" => o.root = val()?.into(),
                 "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds".to_string())?,
-                "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
-                _ => return Err(format!("unknown option {a}\n{usage}"))
+                "--exit-with-parent" => o.exit_with_parent = true, "--no-bootstrap" => o.no_bootstrap = true,
+                "--help" | "-h" => { println!("{usage}"); process::exit(0) } _ => return Err(format!("unknown option {a}\n{usage}"))
             }
         }
         if o.token.is_some() && o.token_file.is_some() { return Err(format!("--token and --token-file are mutually exclusive\n{usage}")); }
