@@ -30,10 +30,10 @@ jobs:
           manylinux: '2_31'
       - name: Extract standalone binary
         run: |
-          unzip -j -d bin dist/jupygate-*.whl '*.data/scripts/jupygate'
-          mv bin/jupygate "bin/${{ matrix.binary }}"
-          chmod +x "bin/${{ matrix.binary }}"
-          "bin/${{ matrix.binary }}" --help >/dev/null
+          unzip -j -d "${{ runner.temp }}/bin" dist/jupygate-*.whl '*.data/scripts/jupygate'
+          mv "${{ runner.temp }}/bin/jupygate" "${{ runner.temp }}/bin/${{ matrix.binary }}"
+          chmod +x "${{ runner.temp }}/bin/${{ matrix.binary }}"
+          "${{ runner.temp }}/bin/${{ matrix.binary }}" --help >/dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.os }}
-          path: bin
+          path: ${{ runner.temp }}/bin
       - if: matrix.os == 'ubuntu-latest'
         run: cargo package
 
