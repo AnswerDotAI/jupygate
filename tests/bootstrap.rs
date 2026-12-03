@@ -21,7 +21,7 @@ fn fallback_py_order_ready_gate_and_argv_override() {
     fs::create_dir_all(&proj).unwrap();
 
     // Unready managed venv (missing .ready) is never exposed.
-    let managed_py = mk_venv(&env_root.join("venv"), "python");
+    let managed_py = mk_venv(&env_root.join(".venv"), "python");
     assert!(fallback_py_in(&[&proj], Some(&env_root), false).is_none());
 
     // Ready managed venv resolves bare "python" to its own interpreter.

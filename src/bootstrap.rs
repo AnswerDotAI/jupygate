@@ -6,12 +6,14 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::{env, fs};
 
-/// Default open-source Python toolkit installed into the gateway-managed `py` venv.
+/// Default open-source Python toolkit installed into the gateway-managed `py` project.
 pub const DEFAULT_PKGS: &[&str] = &["ipymini", "fastcore", "pyskills", "aidialog", "exhash", "rgapi", "fastgit", "ptymini"];
 
 const UV_INSTALL: &str = "{ if command -v curl >/dev/null 2>&1; then curl -LsSf --connect-timeout 10 --max-time 60 https://astral.sh/uv/install.sh | sh; \
     elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=60 https://astral.sh/uv/install.sh | sh; \
     else echo 'neither curl nor wget found' >&2; exit 1; fi; } 1>&2";
+
+const PYPROJECT: &str = "[project]\nname = \"jupygate-env\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n\n[tool.uv]\npackage = false\n";
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -39,13 +41,13 @@ fn python3_py() -> Option<KernelSpec> {
 }
 
 fn is_ready(env_root: &Path) -> bool {
-    fs::read_to_string(env_root.join(".ready")).is_ok_and(|s| s.trim() == DEFAULT_PKGS.join("\n")) && venv_py(&env_root.join("venv")).is_some()
+    fs::read_to_string(env_root.join(".ready")).is_ok_and(|s| s.trim() == DEFAULT_PKGS.join("\n")) && venv_py(&env_root.join(".venv")).is_some()
 }
 
 /// Fallback `py` spec searched only when `kernmini::discover_kernelspecs(None)` lacks `py`.
 pub fn fallback_py_in(roots: &[&Path], env_root: Option<&Path>, probe_python3: bool) -> Option<KernelSpec> {
     roots.iter().find_map(|r| venv_py(&r.join(".venv"))).or_else(|| probe_python3.then(python3_py).flatten())
-        .or_else(|| env_root.filter(|d| d.join(".ready").is_file()).and_then(|d| venv_py(&d.join("venv"))))
+        .or_else(|| env_root.filter(|d| d.join(".ready").is_file()).and_then(|d| venv_py(&d.join(".venv"))))
 }
 
 pub fn fallback_py() -> Option<KernelSpec> {
@@ -73,14 +75,15 @@ fn bootstrap_env(env_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         run(Command::new("sh").args(["-c", UV_INSTALL]).env("UV_INSTALL_DIR", &bin).env("UV_NO_MODIFY_PATH", "1"), "uv installer")?;
         if !uv.is_file() { return Err(format!("uv installer did not create {}", uv.display()).into()); }
     }
-    let (venv, py) = (env_root.join("venv"), env_root.join("venv/bin/python"));
-    if !py.exists() { run(Command::new(&uv).args(["venv", "--clear", "--python", ">=3.12"]).arg(&venv), "uv venv")?; }
-    run(Command::new(&uv).args(["pip", "install", "--python"]).arg(&py).args(DEFAULT_PKGS), "uv pip install")?;
+    let (pyproject, venv) = (env_root.join("pyproject.toml"), env_root.join(".venv"));
+    if !pyproject.exists() { fs::write(&pyproject, PYPROJECT)?; }
+    if !venv.join("bin/python").exists() { let _ = fs::remove_dir_all(&venv); }
+    run(Command::new(&uv).current_dir(env_root).env_remove("VIRTUAL_ENV").env_remove("UV_PROJECT_ENVIRONMENT").arg("add").args(DEFAULT_PKGS), "uv add")?;
     if venv_py(&venv).is_none() { return Err(format!("installed packages did not provide {DEFAULT} kernelspec in {}", venv.display()).into()); }
     Ok(fs::write(env_root.join(".ready"), format!("{}\n", DEFAULT_PKGS.join("\n")))?)
 }
 
-/// Ensure a `py` kernelspec is available: reuse any existing `py`, else bootstrap the managed `uv` venv.
+/// Ensure a `py` kernelspec is available: reuse any existing `py`, else bootstrap the managed `uv` project.
 pub fn ensure(root: &Path, no_bootstrap: bool) {
     let _ = ROOT.set(root.to_path_buf());
     let cwd = env::current_dir().ok();
