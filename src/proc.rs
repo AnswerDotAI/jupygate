@@ -1,9 +1,8 @@
 //! Kernel processes: connection files, spawn from an argv template, watch, terminate.
 
 use kernmini::{ConnectionFile, ConnectionInfo};
-use nix::sys::signal::Signal;
+use nix::{sys::signal::{self, Signal}, unistd::Pid};
 use std::collections::HashMap;
-use std::fs;
 use std::process::{self, Child, Command};
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,7 @@ pub struct SpawnOpts<'a> {
 }
 
 /// One kernel process: spawned from an argv template with a fresh connection file.
-pub struct KernelProc { child: Child, conn_file: ConnectionFile, terminated: bool }
+pub struct KernelProc { child: Option<Child>, conn_file: ConnectionFile }
 
 impl KernelProc {
     /// Write a connection file with 5 distinct local ports and a fresh key, then spawn.
@@ -35,51 +34,37 @@ impl KernelProc {
         std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c.stdin(process::Stdio::null());
         let child = c.spawn()?;
-        Ok(KernelProc { child, conn_file, terminated: false })
+        Ok(KernelProc { child: Some(child), conn_file })
     }
 
     pub fn info(&self) -> &ConnectionInfo { self.conn_file.info() }
 
-    pub fn pid(&self) -> u32 { self.child.id() }
+    pub fn pid(&self) -> u32 { self.child.as_ref().unwrap().id() }
 
-    pub fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
+    pub fn alive(&mut self) -> bool { matches!(self.child.as_mut().unwrap().try_wait(), Ok(None)) }
 
-    fn signal(&self, sig: Signal) { let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.child.id() as i32), sig); }
+    pub fn interrupt(&self) { let _ = signal::kill(Pid::from_raw(self.pid() as i32), Signal::SIGINT); }
 
-    fn signal_group(&self, sig: Signal) { let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.child.id() as i32), sig); }
-
-    fn group_alive(&self) -> bool { nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.child.id() as i32), None).is_ok() }
-
-    pub fn interrupt(&self) { self.signal(Signal::SIGINT) }
-
-    /// SIGTERM then SIGKILL the kernel's process group; reaps the leader and removes the connection file. Blocking.
-    pub fn terminate(&mut self) {
-        if !self.terminated {
-            self.terminated = true;
-            if self.alive() || self.group_alive() {
-                self.signal_group(Signal::SIGTERM);
-                let end = Instant::now() + Duration::from_secs(5);
-                while (self.alive() || self.group_alive()) && Instant::now() < end { std::thread::sleep(Duration::from_millis(50)); }
-                if self.alive() || self.group_alive() {
-                    self.signal_group(Signal::SIGKILL);
-                    if self.alive() {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                    }
-                }
-            }
-        }
-        let _ = fs::remove_file(self.conn_file.path());
+    pub async fn stop(mut self) {
+        let child = self.child.take().unwrap();
+        let _ = tokio::task::spawn_blocking(move || terminate(child)).await;
     }
 }
 
-/// Ensures a spawned process is terminated even if an async creation future is cancelled.
-pub struct ReapOnDrop(pub Option<KernelProc>);
-
-impl ReapOnDrop {
-    pub fn new(proc_: KernelProc) -> Self { Self(Some(proc_)) }
-    pub fn as_ref(&self) -> Option<&KernelProc> { self.0.as_ref() }
-    pub fn take(&mut self) -> KernelProc { self.0.take().expect("proc still held") }
+/// A cancelled start must not leave a child or its subprocesses running.
+impl Drop for KernelProc {
+    fn drop(&mut self) { if let Some(child) = self.child.take() { std::thread::spawn(move || terminate(child)); } }
 }
 
-impl Drop for ReapOnDrop { fn drop(&mut self) { if let Some(mut proc_) = self.0.take() { std::thread::spawn(move || proc_.terminate()); } } }
+fn terminate(mut child: Child) {
+    let group = Pid::from_raw(child.id() as i32);
+    let alive = |child: &mut Child| matches!(child.try_wait(), Ok(None)) || signal::killpg(group, None).is_ok();
+    if !alive(&mut child) { return; }
+    let _ = signal::killpg(group, Signal::SIGTERM);
+    let end = Instant::now() + Duration::from_secs(5);
+    while alive(&mut child) && Instant::now() < end { std::thread::sleep(Duration::from_millis(50)); }
+    if alive(&mut child) {
+        let _ = signal::killpg(group, Signal::SIGKILL);
+        if matches!(child.try_wait(), Ok(None)) { let _ = child.kill(); let _ = child.wait(); }
+    }
+}

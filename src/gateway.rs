@@ -19,7 +19,7 @@ use crate::channels::KernelChannels;
 use crate::kernelspec;
 use crate::mux_core::{ChannelState, MuxCore};
 use crate::paths;
-use crate::proc::{KernelProc, ReapOnDrop, SpawnOpts};
+use crate::proc::{KernelProc, SpawnOpts};
 use crate::server::{cull_cutoff, now, should_cull};
 use crate::session::Msg;
 
@@ -216,10 +216,10 @@ impl KernelLifecycle {
     /// Replace the owned process handle (terminating any prior one first).
     pub async fn replace_proc(&self, next: KernelProc) {
         let old = self.proc_.lock().await.replace(next);
-        if let Some(mut p) = old { task::block_in_place(|| p.terminate()); }
+        if let Some(p) = old { p.stop().await; }
     }
 
-    pub async fn terminate_proc(&self) { let old = self.proc_.lock().await.take(); if let Some(mut p) = old { task::block_in_place(|| p.terminate()); } }
+    pub async fn terminate_proc(&self) { let old = self.proc_.lock().await.take(); if let Some(p) = old { p.stop().await; } }
 
     /// Shut down channels, watcher, and process, invoking `on_close` before terminating the child.
     pub async fn shutdown_with(&self, on_close: impl std::future::Future<Output = ()>) {
@@ -294,12 +294,6 @@ impl<E: KernelEntry> Drop for AbortCreateGuard<E> {
     }
 }
 
-/// Explicitly terminate and reap a candidate kernel process before returning from error/cancel paths.
-async fn reap_proc(mut proc_guard: ReapOnDrop) {
-    let mut proc_ = proc_guard.take();
-    let _ = task::spawn_blocking(move || proc_.terminate()).await;
-}
-
 async fn stop_entry_channels<E: KernelEntry>(entry: &Arc<E>) {
     entry.core().stop_channels().await;
     entry.on_stop_channels();
@@ -329,33 +323,25 @@ async fn connect_and_init<E: KernelEntry>(conn: &ConnectionInfo, username: &str,
 /// Spawn one kernel generation, connect/init channels under `START_TIMEOUT`, and reap synchronously on error or cancellation.
 async fn bring_up<E: KernelEntry>(
     root: &Path, kid: &str, username: &str, launch: &Launch, entry: &Arc<E>, cancel: &CancellationToken
-) -> Result<(ReapOnDrop, Arc<KernelChannels>, Option<String>), BringUpError> {
+) -> Result<(KernelProc, Arc<KernelChannels>, Option<String>), BringUpError> {
     let (entry_c, launch_c, root, kid_c) = (entry.clone(), launch.clone(), root.to_path_buf(), kid.to_string());
     let spawn_res = task::spawn_blocking(move || {
         let ctx = entry_c.spawn_context()?;
-        let proc_ = launch_c.spawn_with(&root, &kid_c, &ctx)?;
-        Ok::<_, std::io::Error>((ReapOnDrop::new(proc_), ctx.path))
+        Ok::<_, std::io::Error>((launch_c.spawn_with(&root, &kid_c, &ctx)?, ctx.path))
     }).await.expect("spawn task panicked");
-    let (proc_guard, spawned_path) = spawn_res.map_err(|e| BringUpError::Respawn(e.to_string()))?;
-    if cancel.is_cancelled() { reap_proc(proc_guard).await; return Err(BringUpError::Cancelled); }
-    let conn_info = proc_guard.as_ref().unwrap().info().clone();
-    let ch = tokio::select! {
-        res = connect_and_init(&conn_info, username, entry) => match res {
-            Ok(ch) => ch,
-            Err(e) => {
-                stop_entry_channels(entry).await;
-                reap_proc(proc_guard).await;
-                return Err(BringUpError::Ready(e));
-            }
-        },
+    let (proc_, spawned_path) = spawn_res.map_err(|e| BringUpError::Respawn(e.to_string()))?;
+    if cancel.is_cancelled() { proc_.stop().await; return Err(BringUpError::Cancelled); }
+    let ready = tokio::select! {
+        res = connect_and_init(proc_.info(), username, entry) => res.map_err(BringUpError::Ready),
         _ = cancel.cancelled() => {
             entry.core().transition(ChannelState::Dead);
-            stop_entry_channels(entry).await;
-            reap_proc(proc_guard).await;
-            return Err(BringUpError::Cancelled);
+            Err(BringUpError::Cancelled)
         }
     };
-    Ok((proc_guard, ch, spawned_path))
+    match ready {
+        Ok(ch) => Ok((proc_, ch, spawned_path)),
+        Err(e) => { stop_entry_channels(entry).await; proc_.stop().await; Err(e) }
+    }
 }
 
 /// Concrete owner of live kernel entries, process lifecycle, cancellation, and teardown.
@@ -405,7 +391,7 @@ impl<E: KernelEntry> KernelPool<E> {
     pub async fn create(&self, id: String, launch: Launch, entry: Arc<E>) -> Result<Arc<ManagedKernel<E>>, String> {
         if self.shutdown.is_cancelled() { close_entry(&entry).await; return Err("gateway shutting down".into()); }
         let mut guard = AbortCreateGuard { teardowns: self.teardowns.clone(), entry: Some(entry.clone()) };
-        let (mut proc_guard, ch, _) = match bring_up(&self.root, &id, self.username, &launch, &entry, &self.shutdown).await {
+        let (proc_, ch, _) = match bring_up(&self.root, &id, self.username, &launch, &entry, &self.shutdown).await {
             Ok(ok) => ok,
             Err(e) => {
                 guard.disarm();
@@ -416,10 +402,9 @@ impl<E: KernelEntry> KernelPool<E> {
         if !entry.core().transition(ChannelState::Ready(ch)) {
             guard.disarm();
             close_entry(&entry).await;
-            reap_proc(proc_guard).await;
+            proc_.stop().await;
             return Err("kernel channels lost during startup".into());
         }
-        let proc_ = proc_guard.take();
         let lifecycle = KernelLifecycle::new(launch, proc_, entry.core().clone());
         let gk = Arc::new(ManagedKernel { lifecycle: lifecycle.clone(), entry });
         {
@@ -481,7 +466,7 @@ impl<E: KernelEntry> KernelPool<E> {
         gk.lifecycle.abort_watcher().await;
         gk.lifecycle.terminate_proc().await;
         if gk.lifecycle.is_deleted() { return None; }
-        let (mut proc_guard, ch, spawned_path) = match bring_up(&self.root, kid, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted).await {
+        let (proc_, ch, spawned_path) = match bring_up(&self.root, kid, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted).await {
             Ok(ok) => ok,
             Err(BringUpError::Cancelled) => return None,
             Err(BringUpError::Respawn(e)) => {
@@ -499,17 +484,17 @@ impl<E: KernelEntry> KernelPool<E> {
                 drop(map);
                 gk.core().transition(ChannelState::Dead);
                 stop_entry_channels(&gk.entry).await;
-                reap_proc(proc_guard).await;
+                proc_.stop().await;
                 return None;
             }
             if !gk.core().transition(ChannelState::Ready(ch)) {
                 drop(map);
                 stop_entry_channels(&gk.entry).await;
-                reap_proc(proc_guard).await;
+                proc_.stop().await;
                 self.remove_failed_restart(kid, &gk).await;
                 return Some(Err(RestartError::Ready("kernel channels lost during restart".into())));
             }
-            gk.lifecycle.replace_proc(proc_guard.take()).await;
+            gk.lifecycle.replace_proc(proc_).await;
             gk.lifecycle.set_phase(LifecyclePhase::Running).await;
         }
         gk.core().synthesize_status("starting");
