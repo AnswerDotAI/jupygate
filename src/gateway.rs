@@ -214,10 +214,7 @@ impl KernelLifecycle {
     }
 
     /// Replace the owned process handle (terminating any prior one first).
-    pub async fn replace_proc(&self, next: KernelProc) {
-        let old = self.proc_.lock().await.replace(next);
-        if let Some(p) = old { p.stop().await; }
-    }
+    pub async fn replace_proc(&self, next: KernelProc) { let old = self.proc_.lock().await.replace(next); if let Some(p) = old { p.stop().await; } }
 
     pub async fn terminate_proc(&self) { let old = self.proc_.lock().await.take(); if let Some(p) = old { p.stop().await; } }
 
@@ -340,7 +337,11 @@ async fn bring_up<E: KernelEntry>(
     };
     match ready {
         Ok(ch) => Ok((proc_, ch, spawned_path)),
-        Err(e) => { stop_entry_channels(entry).await; proc_.stop().await; Err(e) }
+        Err(e) => {
+            stop_entry_channels(entry).await;
+            proc_.stop().await;
+            Err(e)
+        }
     }
 }
 

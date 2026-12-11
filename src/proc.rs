@@ -52,9 +52,7 @@ impl KernelProc {
 }
 
 /// A cancelled start must not leave a child or its subprocesses running.
-impl Drop for KernelProc {
-    fn drop(&mut self) { if let Some(child) = self.child.take() { std::thread::spawn(move || terminate(child)); } }
-}
+impl Drop for KernelProc { fn drop(&mut self) { if let Some(child) = self.child.take() { std::thread::spawn(move || terminate(child)); } } }
 
 fn terminate(mut child: Child) {
     let group = Pid::from_raw(child.id() as i32);
@@ -65,6 +63,9 @@ fn terminate(mut child: Child) {
     while alive(&mut child) && Instant::now() < end { std::thread::sleep(Duration::from_millis(50)); }
     if alive(&mut child) {
         let _ = signal::killpg(group, Signal::SIGKILL);
-        if matches!(child.try_wait(), Ok(None)) { let _ = child.kill(); let _ = child.wait(); }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
