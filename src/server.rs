@@ -188,7 +188,6 @@ pub async fn serve_router(std_listener: std::net::TcpListener, tls: bool, host: 
         h.graceful_shutdown(Some(Duration::from_secs(5)));
     });
     if tls {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let ck = rcgen::generate_simple_self_signed(vec![host.to_string(), "localhost".into()]).expect("self-signed certificate");
         let cfg =
             axum_server::tls_rustls::RustlsConfig::from_pem(ck.cert.pem().into_bytes(), ck.key_pair.serialize_pem().into_bytes()).await.expect("tls config");
