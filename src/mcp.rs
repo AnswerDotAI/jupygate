@@ -206,25 +206,12 @@ fn kernel_reply(action: &str, model: &McpKernel) -> String {
     format!("{action} kernel {}{path} kernel={} language={}{guide}", model.id, model.name, model.language)
 }
 
-fn full_body(text: &str) -> Option<&str> { text.strip_prefix('𝍁')?.strip_suffix('𝍁') }
-
-/// Reply blocks in order. Text blocks end their own line. Marked text protects the combined reply, including headers.
+/// Reply blocks in order. Text blocks end their own line.
 fn stacked(blocks: impl IntoIterator<Item = Value>) -> Vec<Value> {
     let mut out: Vec<Value> = blocks.into_iter().collect();
     let last = out.len().saturating_sub(1);
     for b in &mut out[..last] {
         if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty() && !t.ends_with('\n')).map(|t| format!("{t}\n")) { b["text"] = t.into(); }
-    }
-    if out.iter().any(|b| b["text"].as_str().is_some_and(|t| full_body(t.trim_end_matches('\n')).is_some())) {
-        let mut text = String::new();
-        out.retain(|b| {
-            let Some(t) = b["text"].as_str() else { return true };
-            let body = t.trim_end_matches('\n');
-            text.push_str(full_body(body).unwrap_or(body));
-            text.push_str(&t[body.len()..]);
-            false
-        });
-        out.insert(0, text_block(format!("𝍁{text}𝍁")));
     }
     out
 }
@@ -515,8 +502,8 @@ impl Mcp {
 
 /// MCP content for an execution's iopub messages: the text, then one image per display.
 fn render_output(msgs: &[Msg]) -> Vec<Value> {
-    let r = render::render(iopub(msgs), true, true);
-    let text = (!r.text.is_empty() || r.images.is_empty()).then(|| text_block(if r.full { format!("𝍁{}𝍁", r.text) } else { r.text }));
+    let r = render::render(iopub(msgs), render::RenderMode::Mcp);
+    let text = (!r.text.is_empty() || r.images.is_empty()).then(|| text_block(r.text));
     text.into_iter().chain(r.images.into_iter().map(|(mime, data)| json!({"type": "image", "data": data, "mimeType": mime}))).collect()
 }
 

@@ -81,6 +81,11 @@ async def test_mcp_session_story(gateway):
         assert _call(gateway, s1, 'exec', code="from IPython.display import Markdown\nMarkdown('**md**')") == '**md**'
         out = _call(gateway, s1, 'exec', code="from IPython.display import display\ndisplay({'text/plain': 'full-doc'}, raw=True, metadata={'full': True})")
         assert out == '𝍁full-doc𝍁'
+        mixed = _call(gateway, s1, 'exec', code="""print('start')
+display({'text/plain': 'full-doc'}, raw=True, metadata={'full': True})
+print('end')""")
+        before, doc, after = mixed.split('𝍁')
+        assert 'start' in before and 'full-doc' in doc and 'end' in after
         png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
         _, result = _rpc(gateway, 'tools/call', dict(name='exec', arguments=dict(code=f"from IPython.display import display\ndisplay({{'image/png': {png!r}}}, raw=True)")), s1)
         assert [c['mimeType'] for c in result['content'] if c['type'] == 'image'] == ['image/png']

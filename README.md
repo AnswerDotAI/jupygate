@@ -41,4 +41,5 @@ jupygate service uninstall
 - Kernelspecs: `GET /api/kernelspecs`, `GET /api/kernelspecs/{name}` (matching `jupyter kernelspec list` search order).
 - Terminals: `GET/POST /api/terminals`, `GET/DELETE /api/terminals/{name}`, `WS /terminals/websocket/{name}` (Jupyter terminado JSON-array framing). Terminal lifetimes are independent of kernel deletions.
 - MCP: `POST /mcp` and `DELETE /mcp` (Streamable HTTP JSON-RPC with `list_kernels`, `create`, `use_kernel`, `delete_kernel`, `exec`, `restart`, `interrupt`, `/params/jupygate` session defaults, and `"jupygate": true` in the `initialize` result).
+  `exec` encloses each output with `metadata.full: true` in `𝍁…𝍁`. Session compaction can preserve that text and still shorten other outputs from the same execution. The 1 MiB text limit applies to the combined reply before it leaves the gateway.
 - Contract: `GET /` returns `{"version", "cwd"}` and `GET /openapi.json` returns the public OpenAPI 3.1 schema.
