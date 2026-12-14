@@ -7,8 +7,7 @@ use std::collections::HashSet;
 
 /// One mounted route, recorded by `routes!` beside its `.route` call. The schema thunks come from the route table's `query()`, `body()`, and `ret()` annotations; None means the route has none.
 pub struct Route {
-    pub method: &'static str,
-    pub path: &'static str,
+    pub method: &'static str, pub path: &'static str,
     /// Listed by the served spec: marked `pub` in its route table
     pub public: bool,
     /// The handler's `module::name`, used to derive its operation id

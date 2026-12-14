@@ -497,12 +497,17 @@ impl MuxCore {
 
     pub fn broadcast(&self, msg: &Msg) { let frame = to_frame(msg); for cq in self.clients.lock().unwrap().sockets.values() { cq.put_frame(frame.clone()); } }
 
-    /// Route parented iopub directly to its owning collector (and broadcast unparented/global status to all collectors), while always broadcasting to attached WebSocket frontends.
-    pub fn relay_iopub(&self, msg: &Msg) {
+    /// Route parented iopub directly to its owning collector (and unparented status to all collectors) without broadcasting to WebSocket frontends.
+    pub fn relay_collector(&self, msg: &Msg) {
         if let Some(sid) = msg.parent_session() {
             let mut cols = self.collectors.lock().unwrap();
             if let Some(tx) = cols.get(sid) && tx.send(Ok(msg.clone())).is_err() { cols.remove(sid); }
         } else { self.collectors.lock().unwrap().retain(|_, tx| tx.send(Ok(msg.clone())).is_ok()); }
+    }
+
+    /// Route parented iopub to its owning collector and broadcast to attached WebSocket frontends.
+    pub fn relay_iopub(&self, msg: &Msg) {
+        self.relay_collector(msg);
         self.broadcast(msg);
     }
 

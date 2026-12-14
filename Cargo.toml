@@ -23,7 +23,7 @@ base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
 aihist = { version = "0.1.18", default-features = false }
-kernmini = ">=0.1.24, <1"
+kernmini = ">=0.1.28, <1"
 nix = { version = "0.32", features = ["signal"] }
 ptymini = ">=0.0.9, <1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }

@@ -58,3 +58,41 @@ def test_port_file(tmp_path):
     bad = subprocess.run(['jupygate', '--port', '0', '--root', str(tmp_path)],
         env={**os.environ, 'JUPYGATE_TOKEN': 'retired'}, capture_output=True, text=True, timeout=10)
     assert bad.returncode != 0 and '--token-file' in bad.stderr
+
+
+def test_unix_socket(tmp_path):
+    "`--unix-socket PATH` serves HTTP/WS over a 0600 UDS, enforces auth and trust-loopback, sets JUPYGATE_URL, and unlinks on shutdown."
+    import stat, subprocess, tempfile, time
+    from urllib.parse import quote
+    from jupywire.session import Session, to_frame
+    from websockets.sync.client import unix_connect
+    from helpers import _exec, _recv_until
+    tok = tmp_path/'tok'; tok.write_text('secret\n')
+    def _wait(proc, c):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, f'exited early: {proc.returncode}'
+            try: return c.get('/')
+            except httpx.ConnectError: time.sleep(0.02)
+        raise TimeoutError('gateway did not start')
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='jg') as td:
+        sock = Path(td)/'rg.sock'
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url='http://localhost', timeout=5) as c:
+            proc = subprocess.Popen(['jupygate', '--unix-socket', str(sock), '--token-file', str(tok), '--root', str(tmp_path)])
+            try:
+                assert _wait(proc, c).status_code == 403
+                assert stat.S_IMODE(sock.stat().st_mode) == 0o600
+                assert c.get('/', headers={'Authorization': 'Bearer secret'}).status_code == 200
+            finally: proc.terminate(); proc.wait(timeout=10)
+            assert not sock.exists()
+            proc = subprocess.Popen(['jupygate', '--unix-socket', str(sock), '--token-file', str(tok), '--trust-loopback', '--root', str(tmp_path)])
+            try:
+                assert _wait(proc, c).status_code == 200
+                kid = c.post('/api/kernels', timeout=90).json()['id']
+                ses = Session()
+                with unix_connect(str(sock), f'ws://localhost/api/kernels/{kid}/channels?session_id={ses.session}') as ws:
+                    ws.send(to_frame(_exec(ses, "import os; print(os.environ['JUPYGATE_URL'])")))
+                    m = _recv_until(ws, lambda m: m['header']['msg_type'] == 'stream')
+                assert m['content']['text'].strip() == f"http+unix://{quote(str(sock), safe='')}"
+            finally: proc.terminate(); proc.wait(timeout=10)
+            assert not sock.exists()

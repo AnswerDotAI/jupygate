@@ -40,6 +40,7 @@ Issues = "https://github.com/AnswerDotAI/jupygate/issues"
 Documentation = "https://AnswerDotAI.github.io/jupygate/"
 [tool.maturin]
 bindings = "bin"
+python-source = "python"
 
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }]
@@ -49,3 +50,4 @@ dev-profile = "dev"
 
 [tool.fastship]
 branch = "main"
+lib-path = "python/jupygate"

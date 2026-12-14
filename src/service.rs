@@ -48,32 +48,43 @@ fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
     else { env::current_dir().map(|p| p.join(path)).map_err(|e| format!("cannot read working directory: {e}")) }
 }
 
-fn executable(meta: &ServiceMeta, program: &str) -> Result<PathBuf> {
-    if program.contains('/') { return absolute(program); }
-    let path = env::var_os("PATH").ok_or_else(|| "PATH is not set".to_string())?;
-    env::split_paths(&path).map(|dir| dir.join(program)).find(|path| path.is_file())
-        .ok_or_else(|| format!("{} executable not found on PATH: {program}", meta.bin))
-}
-
 fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> {
     let path = absolute(path)?;
     if kind(&path) { fs::canonicalize(&path).map_err(|e| format!("cannot resolve {name} {}: {e}", path.display())) }
     else { Err(format!("{name} not found: {}", path.display())) }
 }
 
-/// Take `install`'s own options out of `args`. The rest are the server's, passed through with `--root` (default: the working directory) and `--token-file` made absolute, after `validate` has checked them.
-fn parse_install(meta: &ServiceMeta, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<Config> {
+/// Resolve paths before the service changes its working directory.
+fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<Config> {
     let (mut workdir, mut root, mut env_file, mut token_file, mut server) = (".".to_string(), ".".to_string(), None, None, vec![]);
-    let mut args = args.iter();
+    let mut opts = crate::bootstrap::BootstrapOpts::default();
+    let usage = usage(meta);
+    let mut args = args.iter().cloned();
     while let Some(a) = args.next() {
-        let mut val = || args.next().cloned().ok_or_else(|| format!("{a} needs a value\n{}", usage(meta)));
+        if opts.parse_flag(&a, &mut args, &usage)? { continue; }
+        let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{usage}"));
         match a.as_str() {
-            "--workdir" => workdir = val()?, "--root" => root = val()?, "--env-file" => env_file = Some(existing(&val()?, "environment file", Path::is_file)?),
-            "--token-file" => token_file = Some(absolute(val()?)?), _ => server.push(a.clone())
+            "--workdir" => workdir = val()?,
+            "--root" => root = val()?,
+            "--env-file" => env_file = Some(existing(&val()?, "environment file", Path::is_file)?),
+            "--token-file" => token_file = Some(absolute(val()?)?),
+            "--unix-socket" => {
+                let p = absolute(val()?)?;
+                server.extend([a, p.display().to_string()]);
+            }
+            _ => server.push(a),
         }
     }
     server.extend(["--root".into(), existing(&root, "files root", Path::is_dir)?.display().to_string()]);
     if let Some(path) = &token_file { server.extend(["--token-file".into(), path.display().to_string()]); }
+    if opts.myenv { server.push("--myenv".into()); }
+    else { opts.env_dir = opts.explicit_dir(spec); }
+    for (flag, path) in [("--env-dir", &mut opts.env_dir), ("--base", &mut opts.base)] {
+        if let Some(p) = path {
+            *p = absolute(&*p)?;
+            server.extend([flag.into(), p.display().to_string()]);
+        }
+    }
     validate(server.clone())?;
     Ok(Config { workdir: existing(&workdir, "working directory", Path::is_dir)?, env_file, token_file, server })
 }
@@ -101,13 +112,15 @@ pub fn server_command(binary: &Path, config: &Config) -> Vec<String> {
     vec!["/bin/bash".into(), "-lc".into(), command]
 }
 
-/// The service PATH value: the binary's own directory (the venv bin, under a pip install) ahead of `system`, because launchd and systemd give user services a minimal default and kernels must find python.
-fn path_env(binary: &Path, system: &str) -> String { format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()) }
+#[cfg(target_os = "macos")] const LAUNCHD_SYS_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const SYSTEMD_SYS_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The virtual environment root holding `binary`, when `binary` lives under `<venv>/bin/`.
-fn venv_env(binary: &Path) -> Option<String> {
-    let prefix = binary.parent()?.parent()?;
-    prefix.join("pyvenv.cfg").exists().then(|| prefix.display().to_string())
+/// Keep the installer's data directory as a default, not an explicit --env-dir overriding the service's environment file.
+fn service_env(binary: &Path, system: &str) -> Vec<(&'static str, String)> {
+    let mut vars = vec![("PATH", format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()))];
+    if let Some(venv) = crate::bootstrap::venv_prefix(binary) { vars.push(("VIRTUAL_ENV", venv.display().to_string())); }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") && !xdg.is_empty() { vars.push(("XDG_DATA_HOME", xdg)); }
+    vars
 }
 
 #[cfg(target_os = "macos")]
@@ -115,8 +128,7 @@ pub fn launchd_plist(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: 
     let mut keep_alive = Dictionary::new();
     keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
     let mut envs = Dictionary::new();
-    envs.insert("PATH".into(), Value::String(path_env(binary, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")));
-    if let Some(venv) = venv_env(binary) { envs.insert("VIRTUAL_ENV".into(), Value::String(venv)); }
+    for (k, v) in service_env(binary, LAUNCHD_SYS_PATH) { envs.insert(k.into(), Value::String(v)); }
     let mut dict = Dictionary::new();
     dict.insert("Label".into(), Value::String(meta.label.into()));
     dict.insert("ProgramArguments".into(), Value::Array(cmd.iter().cloned().map(Value::String).collect()));
@@ -140,9 +152,8 @@ fn systemd_path(path: &Path) -> String {
 }
 
 pub fn systemd_unit(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: &Config) -> String {
-    let mut envs =
-        format!("Environment={}", systemd_quote(&format!("PATH={}", path_env(binary, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"))));
-    if let Some(venv) = venv_env(binary) { envs.push_str(&format!("\nEnvironment={}", systemd_quote(&format!("VIRTUAL_ENV={venv}")))); }
+    let envs = service_env(binary, SYSTEMD_SYS_PATH).into_iter().map(|(k, v)| format!("Environment={}", systemd_quote(&format!("{k}={v}")))).collect::<Vec<_>>()
+        .join("\n");
     format!(
         "[Unit]\nDescription={}\n\n[Service]\nExecStart={}\nWorkingDirectory={}\n{}\nRestart=on-failure\nKillSignal=SIGINT\nKillMode=mixed\n\n[Install]\nWantedBy=default.target\n",
         meta.description, cmd.iter().map(|s| systemd_quote(s)).collect::<Vec<_>>().join(" "), systemd_path(&config.workdir), envs
@@ -196,15 +207,13 @@ fn systemctl(args: &[&str], check: bool) -> Result<i32> {
     if check && !status.success() { Err(format!("systemctl {} exited with {status}", args.join(" "))) } else { Ok(status.code().unwrap_or(1)) }
 }
 
-fn install(meta: &ServiceMeta, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
+fn install(
+    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
     let manager = manager(meta)?;
     let home = home()?;
-    let config = parse_install(meta, args, validate)?;
+    let config = parse_install(meta, spec, args, validate)?;
     if let Some(path) = &config.token_file { ensure_token(path)?; }
-    let no_bootstrap = config.server.iter().any(|a| a == "--no-bootstrap");
-    let root = config.server.windows(2).rev().find(|w| w[0] == "--root").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| config.workdir.clone());
-    crate::bootstrap::ensure(&root, no_bootstrap);
-    let binary = executable(meta, program)?;
+    let binary = kernmini::resolve_program(Path::new(program)).ok_or_else(|| format!("{} executable not found on PATH: {program}", meta.bin))?;
     let cmd = server_command(&binary, &config);
     let path = service_path(meta, manager, &home);
     match manager {
@@ -253,10 +262,11 @@ fn control(meta: &ServiceMeta, action: &str) -> Result<i32> {
     }
 }
 
-pub fn run(meta: &ServiceMeta, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
+pub fn run(
+    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
     let Some(action) = args.first().map(String::as_str) else { return Err(usage(meta)) };
     match action {
-        "install" => install(meta, program, &args[1..], validate), "uninstall" if args.len() == 1 => uninstall(meta),
+        "install" => install(meta, spec, program, &args[1..], validate), "uninstall" if args.len() == 1 => uninstall(meta),
         "start" | "stop" | "restart" | "status" if args.len() == 1 => control(meta, action), _ => Err(usage(meta))
     }
 }

@@ -6,6 +6,8 @@ use axum::response::{IntoResponse, Json, Response};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::{env, fs};
 use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
@@ -16,6 +18,38 @@ use crate::session::{Msg, iopub};
 use aihist::output as render;
 
 const PROTOCOLS: [&str; 2] = ["2025-11-25", "2025-06-18"];
+
+fn env_bin_dir(prefix: &Path) -> PathBuf { prefix.join(if cfg!(windows) { "Scripts" } else { "bin" }) }
+
+fn same_dir(a: &Path, b: &Path) -> bool { a == b || fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y) }
+
+fn strip_caller_key(k: &str) -> bool {
+    matches!(
+        k, "PATH" | "VIRTUAL_ENV" | "CONDA_PREFIX" | "CONDA_DEFAULT_ENV" | "CONDA_SHLVL" | "CONDA_EXE" | "CONDA_PYTHON_EXE" | "_CE_CONDA" | "_CE_M"
+            | "CONDA_PROMPT_MODIFIER" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONNOUSERSITE" | "PYTHONUSERBASE" | "PYTHONSTARTUP" | "PYTHONEXECUTABLE"
+            | "PIP_CONSTRAINT" | "UV_CONSTRAINT" | "PIP_USER" | "UV_PROJECT_ENVIRONMENT" | "UV_PYTHON" | "PIP_PREFIX" | "PIP_TARGET" | "JPY_PARENT_PID"
+    ) || (k != "JUPYGATE_AGENT" && (k.starts_with("JUPYGATE_") || k.starts_with("RUSTYGATE_")))
+}
+
+/// Merge local MCP caller defaults into the gateway's environment, preserving gateway Python/venv/constraints while keeping caller exports and non-env `PATH` entries.
+pub fn merge_caller_env(caller_env: Option<&HashMap<String, String>>) -> Option<HashMap<String, String>> {
+    let caller = caller_env.filter(|e| !e.is_empty())?;
+    let caller_bins: Vec<PathBuf> =
+        ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(|k| caller.get(k)).filter(|v| !v.is_empty()).map(|v| env_bin_dir(Path::new(v))).collect();
+    let mut out: HashMap<String, String> = caller.iter().filter(|(k, _)| !strip_caller_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let Some(caller_path) = caller.get("PATH") {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut push = |d: PathBuf| {
+            if !d.as_os_str().is_empty() && !dirs.iter().any(|x| same_dir(x, &d)) { dirs.push(d); }
+        };
+        for d in crate::bootstrap::active_path_dirs() { push(d); }
+        for k in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = env::var_os(k).filter(|v| !v.is_empty()) { push(env_bin_dir(Path::new(&p))); } }
+        for d in env::split_paths(caller_path) { if !caller_bins.iter().any(|b| same_dir(b, &d)) { push(d); } }
+        if let Some(gw_path) = env::var_os("PATH") { for d in env::split_paths(&gw_path) { push(d); } }
+        if let Ok(joined) = env::join_paths(&dirs) { out.insert("PATH".into(), joined.to_string_lossy().into_owned()); }
+    }
+    Some(out)
+}
 
 /// The subset of a kernel model that MCP exposes and tracks.
 #[derive(Clone, Debug)]
@@ -31,11 +65,9 @@ impl From<crate::gateway::KernelModel> for McpKernel {
 pub struct McpCreate { pub kernel: String, pub cwd: Option<String>, pub appendenv: Option<HashMap<String, String>>, pub launcher: &'static str }
 
 impl McpCreate {
-    pub async fn into_launch_input(self) -> Result<crate::gateway::LaunchInput, String> {
-        let specs = kernelspec::specs().await;
-        if !specs.contains_key(&self.kernel) { return Err(kernelspec::unknown(&self.kernel, &specs)); }
-        Ok(crate::gateway::LaunchInput { name: Some(self.kernel), appendenv: self.appendenv, cwd: self.cwd, launcher: Some(self.launcher.into()),
-            ..Default::default() })
+    pub fn into_launch_input(self) -> crate::gateway::LaunchInput {
+        crate::gateway::LaunchInput { name: Some(self.kernel), appendenv: self.appendenv, cwd: self.cwd, launcher: Some(self.launcher.into()),
+            ..Default::default() }
     }
 }
 
@@ -344,7 +376,8 @@ impl Mcp {
     async fn open<B: McpBackend>(
         &self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>, caller: &B::Caller) -> Result<(String, Vec<Value>), String> {
         let d = self.defaults(sid).await;
-        let req = McpCreate { kernel: kernel.to_string(), cwd: cwd.map(String::from).or_else(|| d.cwd.clone()), appendenv: d.env.clone(), launcher: "mcp" };
+        let req = McpCreate { kernel: kernel.to_string(), cwd: cwd.map(String::from).or_else(|| d.cwd.clone()), appendenv: merge_caller_env(d.env.as_ref()),
+            launcher: "mcp" };
         let m = backend.create_kernel(req, caller).await?;
         let startup_msgs = match self.run_startup(backend, sid, &m, caller).await {
             Ok(msgs) => msgs, Err(e) => { backend.delete_kernel(&m.id).await; return Err(e); }

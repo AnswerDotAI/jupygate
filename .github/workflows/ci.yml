@@ -34,6 +34,7 @@ jobs:
           mv "${{ runner.temp }}/bin/jupygate" "${{ runner.temp }}/bin/${{ matrix.binary }}"
           chmod +x "${{ runner.temp }}/bin/${{ matrix.binary }}"
           "${{ runner.temp }}/bin/${{ matrix.binary }}" --help >/dev/null
+          "${{ runner.temp }}/bin/${{ matrix.binary }}" setup --help >/dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}

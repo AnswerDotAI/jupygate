@@ -42,8 +42,7 @@ pub struct SpawnContext {
 /// Resolved kernel launch recipe: fixed at creation and replayed on every restart.
 #[derive(Clone)]
 pub struct Launch {
-    pub name: String,
-    pub argv: Vec<String>,
+    pub name: String, pub argv: Vec<String>,
     /// The kernelspec's `env`, merged before caller secrets and `appendenv`.
     pub ks_env: HashMap<String, String>,
     /// Explicit base environment replacement (`env`), if requested.
@@ -51,10 +50,7 @@ pub struct Launch {
     /// Explicit environment overlay (`appendenv`), winning over kernelspec env and caller secrets.
     pub appendenv: HashMap<String, String>,
     /// Explicit working directory override (`cwd`); `None` derives from path or served root.
-    pub cwd: Option<String>,
-    pub message_interrupt: bool,
-    pub cull_idle: Option<f64>,
-    pub launcher: Option<String>,
+    pub cwd: Option<String>, pub message_interrupt: bool, pub cull_idle: Option<f64>, pub launcher: Option<String>,
 }
 
 impl Launch {
@@ -67,7 +63,7 @@ impl Launch {
             let mut specs = kernelspec::load();
             let Some(ks) = specs.remove(&name) else { return Err(std::io::Error::other(kernelspec::unknown(&name, &specs))); };
             let ks_env = ks.env().into_iter().map(|(k, v)| (k, v.as_str().unwrap_or_default().to_string())).collect();
-            (name, ks.argv(), ks_env, ks.message_interrupt())
+            (name, ks.argv(None), ks_env, ks.message_interrupt())
         };
         if argv.is_empty() { return Err(std::io::Error::other("kernel argv is empty")); }
         let cull_idle = input.cull_idle.filter(|&s| s.is_finite() && s > 0.0);

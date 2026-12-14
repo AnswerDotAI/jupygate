@@ -6,22 +6,27 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, io::Write, process, time::SystemTime, time::UNIX_EPOCH};
+use std::{env, fmt::Write as _, fs, io, io::Write, process, time::SystemTime, time::UNIX_EPOCH};
 use tokio::time;
 use uuid::Uuid;
 
 use crate::api::err;
+use crate::bootstrap::{self, BootstrapOpts, EnvSpec};
 use crate::mcp::Mcp;
 use crate::service::{self, ServiceMeta};
 
 /// Common command-line options shared by `jupygate` and downstream gateways.
 pub struct ServerOpts {
-    pub host: String, pub port: u16, pub port_file: Option<PathBuf>, pub token: Option<String>, pub token_file: Option<String>, pub trust_loopback: bool,
-    pub tls: bool, pub root: PathBuf, pub cull_idle: f64, pub exit_with_parent: bool, pub no_bootstrap: bool
+    pub host: Option<String>, pub port: Option<u16>, pub port_file: Option<PathBuf>, pub unix_socket: Option<PathBuf>, pub token: Option<String>,
+    pub token_file: Option<String>, pub trust_loopback: bool, pub tls: bool, pub root: PathBuf, pub cull_idle: f64, pub exit_with_parent: bool,
+    pub bootstrap: BootstrapOpts
 }
+
+pub enum Listener { Tcp(std::net::TcpListener, SocketAddr), Unix(std::os::unix::net::UnixListener, PathBuf) }
 
 impl ServerOpts {
     pub fn parse(args: impl IntoIterator<Item = String>, usage: &str) -> Result<Self, String> { Self::parse_with(args, usage, |_, _| Ok(false)) }
@@ -30,52 +35,73 @@ impl ServerOpts {
         args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&str, &mut dyn Iterator<Item = String>) -> Result<bool, String>
     ) -> Result<Self, String> {
         let root = env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-        let mut o = Self { host: "127.0.0.1".into(), port: 8787, port_file: None, token: None, token_file: None, trust_loopback: false, tls: false, root,
-            cull_idle: 0.0, exit_with_parent: false, no_bootstrap: false };
+        let mut o = Self { host: None, port: None, port_file: None, unix_socket: None, token: None, token_file: None, trust_loopback: false,
+            tls: false, root, cull_idle: 0.0, exit_with_parent: false, bootstrap: BootstrapOpts::default() };
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
-            if extra(&a, &mut args)? { continue; }
+            if extra(&a, &mut args)? || o.bootstrap.parse_flag(&a, &mut args, usage)? { continue; }
             let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{usage}"));
             match a.as_str() {
-                "--host" => o.host = val()?, "--port" => o.port = val()?.parse().map_err(|_| "--port must be a number".to_string())?,
-                "--port-file" => o.port_file = Some(val()?.into()), "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?),
+                "--host" => o.host = Some(val()?), "--port" => o.port = Some(val()?.parse().map_err(|_| "--port must be a number".to_string())?),
+                "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()),
+                "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?),
                 "--trust-loopback" => o.trust_loopback = true, "--tls" => o.tls = true, "--root" => o.root = val()?.into(),
                 "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds".to_string())?,
-                "--exit-with-parent" => o.exit_with_parent = true, "--no-bootstrap" => o.no_bootstrap = true,
-                "--help" | "-h" => { println!("{usage}"); process::exit(0) } _ => return Err(format!("unknown option {a}\n{usage}"))
+                "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
+                _ => return Err(format!("unknown option {a}\n{usage}"))
             }
         }
         if o.token.is_some() && o.token_file.is_some() { return Err(format!("--token and --token-file are mutually exclusive\n{usage}")); }
+        if o.unix_socket.as_deref().is_some_and(|p| p.as_os_str().is_empty()) { return Err(format!("--unix-socket path cannot be empty\n{usage}")); }
+        if o.unix_socket.is_some() && (o.tls || o.port_file.is_some() || o.host.is_some() || o.port.is_some()) {
+            return Err(format!("--unix-socket cannot be combined with --host, --port, --port-file, or --tls\n{usage}"));
+        }
+        o.bootstrap.validate(usage)?;
         Ok(o)
     }
 
+    pub fn host(&self) -> &str { self.host.as_deref().unwrap_or("127.0.0.1") }
+
     pub fn load_token(&self) -> Result<Option<String>, String> { load_token(self.token.as_deref(), self.token_file.as_deref()) }
 
-    pub fn bind(&self) -> std::io::Result<(std::net::TcpListener, SocketAddr, String)> {
-        let (listener, addr) = bind_listener(&self.host, self.port)?;
+    pub fn bind(&self) -> io::Result<(Listener, String)> {
+        if let Some(p) = &self.unix_socket { let (listener, path) = bind_unix(p)?; return Ok((Listener::Unix(listener, path.clone()), uds_url(&path))); }
+        let (listener, addr) = bind_listener(self.host(), self.port.unwrap_or(8787))?;
         if let Some(pf) = &self.port_file { write_port_file(pf, addr.port())?; }
-        let url = format!("{}://127.0.0.1:{}", if self.tls { "https" } else { "http" }, addr.port());
-        Ok((listener, addr, url))
+        Ok((Listener::Tcp(listener, addr), format!("{}://127.0.0.1:{}", if self.tls { "https" } else { "http" }, addr.port())))
     }
 }
 
-/// Handle `service ...` subcommands immediately, or return the remaining CLI arguments for server startup.
-pub fn cli_args(meta: &ServiceMeta, validate: impl Fn(&[String]) -> Result<(), String>) -> Vec<String> {
+/// Handle `service ...` and `setup ...` subcommands immediately, or return the remaining CLI arguments for server startup.
+pub fn cli_args(meta: &ServiceMeta, spec: &EnvSpec, validate: impl Fn(&[String]) -> Result<(), String>) -> Vec<String> {
     let mut args = env::args();
     let program = args.next().expect("argv[0]");
     let mut args = args.peekable();
-    if args.peek().is_some_and(|a| a == "service") {
-        args.next();
-        let rest: Vec<String> = args.collect();
-        match service::run(meta, &program, &rest, |a| validate(&a)) {
-            Ok(code) => process::exit(code),
-            Err(e) => {
-                eprintln!("{e}");
-                process::exit(2);
+    match args.peek().map(String::as_str) {
+        Some("service") => {
+            args.next();
+            let rest: Vec<String> = args.collect();
+            match service::run(meta, spec, &program, &rest, |a| validate(&a)) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("{e}");
+                    process::exit(2);
+                }
             }
         }
+        Some("setup") => {
+            args.next();
+            let rest: Vec<String> = args.collect();
+            match bootstrap::run_setup(spec, &rest) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("{e}");
+                    process::exit(2);
+                }
+            }
+        }
+        _ => args.collect(),
     }
-    args.collect()
 }
 
 /// Run an idle-culling tick once per minute on a background task.
@@ -126,8 +152,8 @@ pub fn origin_ok(headers: &axum::http::HeaderMap) -> bool {
     matches!(scheme, "http" | "https") && rest.split('/').next().is_some_and(|authority| authority.eq_ignore_ascii_case(host))
 }
 
-pub fn authorized(token: Option<&str>, trust_loopback: bool, peer: IpAddr, authorization: &str, query: &str) -> bool {
-    if trust_loopback && is_loopback(peer) { return true; }
+pub fn authorized(token: Option<&str>, trust_loopback: bool, is_local: bool, authorization: &str, query: &str) -> bool {
+    if trust_loopback && is_local { return true; }
     match token {
         None => true,
         Some(t) => {
@@ -142,10 +168,12 @@ pub fn authorized(token: Option<&str>, trust_loopback: bool, peer: IpAddr, autho
 #[derive(Clone)]
 pub struct AuthConfig { pub token: Option<String>, pub trust_loopback: bool }
 
-async fn auth_mw(
-    State(auth): State<Arc<AuthConfig>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+#[derive(Clone, Copy)] struct UnixPeer;
+
+async fn auth_mw(State(auth): State<Arc<AuthConfig>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let is_local = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| req.extensions().get::<UnixPeer>().is_some(), |c| is_loopback(c.0.ip()));
     let authorization = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !authorized(auth.token.as_deref(), auth.trust_loopback, peer.ip(), authorization, req.uri().query().unwrap_or("")) {
+    if !authorized(auth.token.as_deref(), auth.trust_loopback, is_local, authorization, req.uri().query().unwrap_or("")) {
         return err(StatusCode::FORBIDDEN, "forbidden");
     }
     next.run(req).await
@@ -161,6 +189,36 @@ pub fn bind_listener(host: &str, port: u16) -> std::io::Result<(std::net::TcpLis
     let listener = std::net::TcpListener::bind((host, port))?;
     let addr = listener.local_addr()?;
     Ok((listener, addr))
+}
+
+pub fn uds_url(path: &Path) -> String {
+    let mut out = String::from("http+unix://");
+    for b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { out.push(*b as char); } else { let _ = write!(out, "%{b:02X}"); }
+    }
+    out
+}
+
+pub fn bind_unix(path: &Path) -> io::Result<(std::os::unix::net::UnixListener, PathBuf)> {
+    if path.as_os_str().is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "--unix-socket path cannot be empty")); }
+    let path = std::path::absolute(path)?;
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p)?; }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_socket() => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a Unix socket", path.display()))),
+        Ok(_) => match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("Unix socket {} is already in use", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
+            Err(e) => return Err(e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).and_then(|()| listener.set_nonblocking(true)) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok((listener, path))
 }
 
 /// Atomically write the bound TCP port (`"{port}\n"`) to `path` via sibling temp file + rename.
@@ -180,21 +238,37 @@ pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
 }
 
 /// Serve `router` on an already-bound listener (with optional self-signed TLS) until `signal` resolves, with a bounded graceful drain on both plain HTTP and TLS so child cleanup always runs.
-pub async fn serve_router(std_listener: std::net::TcpListener, tls: bool, host: &str, router: Router, signal: impl Future<Output = ()> + Send + 'static) {
-    let handle = axum_server::Handle::new();
-    let h = handle.clone();
-    tokio::spawn(async move {
-        signal.await;
-        h.graceful_shutdown(Some(Duration::from_secs(5)));
-    });
-    if tls {
-        let ck = rcgen::generate_simple_self_signed(vec![host.to_string(), "localhost".into()]).expect("self-signed certificate");
-        let cfg =
-            axum_server::tls_rustls::RustlsConfig::from_pem(ck.cert.pem().into_bytes(), ck.key_pair.serialize_pem().into_bytes()).await.expect("tls config");
-        axum_server::from_tcp_rustls(std_listener, cfg).handle(handle).serve(router.into_make_service_with_connect_info::<SocketAddr>()).await
-            .expect("server failed");
-    } else {
-        axum_server::from_tcp(std_listener).handle(handle).serve(router.into_make_service_with_connect_info::<SocketAddr>()).await.expect("server failed");
+pub async fn serve_router(listener: Listener, tls: bool, host: &str, router: Router, signal: impl Future<Output = ()> + Send + 'static) {
+    match listener {
+        Listener::Tcp(std_listener, _) => {
+            let handle = axum_server::Handle::new();
+            let h = handle.clone();
+            tokio::spawn(async move {
+                signal.await;
+                h.graceful_shutdown(Some(Duration::from_secs(5)));
+            });
+            if tls {
+                let ck = rcgen::generate_simple_self_signed(vec![host.to_string(), "localhost".into()]).expect("self-signed certificate");
+                let cfg = axum_server::tls_rustls::RustlsConfig::from_pem(ck.cert.pem().into_bytes(), ck.key_pair.serialize_pem().into_bytes()).await
+                    .expect("tls config");
+                axum_server::from_tcp_rustls(std_listener, cfg).handle(handle).serve(router.into_make_service_with_connect_info::<SocketAddr>()).await
+                    .expect("server failed");
+            } else {
+                axum_server::from_tcp(std_listener).handle(handle).serve(router.into_make_service_with_connect_info::<SocketAddr>()).await
+                    .expect("server failed");
+            }
+        }
+        Listener::Unix(std_listener, path) => {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let ul = tokio::net::UnixListener::from_std(std_listener).expect("unix listener");
+            let mut srv = tokio::spawn(async move {
+                axum::serve(ul, router.layer(axum::Extension(UnixPeer))).with_graceful_shutdown(async { let _ = rx.await; }).await.expect("server failed");
+            });
+            signal.await;
+            let _ = tx.send(());
+            if time::timeout(Duration::from_secs(5), &mut srv).await.is_err() { srv.abort(); }
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 

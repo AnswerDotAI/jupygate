@@ -8,12 +8,9 @@ use std::time::{Duration, Instant};
 
 /// Parameters for spawning a kernel process.
 pub struct SpawnOpts<'a> {
-    pub argv: &'a [String],
-    pub appendenv: Option<&'a HashMap<String, String>>,
+    pub argv: &'a [String], pub appendenv: Option<&'a HashMap<String, String>>,
     /// Gateway-injected variables applied last: `Some(v)` sets, `None` removes from inherited env.
-    pub extra_env: &'a [(&'a str, Option<&'a str>)],
-    pub cwd: Option<&'a str>,
-    pub conn_prefix: &'a str,
+    pub extra_env: &'a [(&'a str, Option<&'a str>)], pub cwd: Option<&'a str>, pub conn_prefix: &'a str,
 }
 
 /// One kernel process: spawned from an argv template with a fresh connection file.

@@ -23,10 +23,7 @@ pub struct TermBinding { pub path: Option<String>, pub scope: Option<String> }
 
 /// One pty session: the core's change hook wakes a tokio `watch` channel, which is the whole asyncio bridge - no event loop machinery crosses the thread boundary.
 pub struct TermSession {
-    pub name: String,
-    pub core: PtyCore,
-    pub binding: TermBinding,
-    changed: watch::Sender<()>,
+    pub name: String, pub core: PtyCore, pub binding: TermBinding, changed: watch::Sender<()>,
     /// How many websocket clients are attached
     attached: AtomicUsize,
 }

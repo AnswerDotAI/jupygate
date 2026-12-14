@@ -27,6 +27,22 @@ async def test_kernelspecs_match_jupyter(gateway, kernels_dir, tmp_path):
         outputs = await kc.exec_outs('print(6 * 7)')
         assert any(o['output_type'] == 'stream' and o['text'].strip() == '42' for o in outputs)
     httpx.delete(f"{gateway}/api/kernels/{kernel['id']}", timeout=30)
+
+    # Explicit interpreter paths are preserved verbatim while bare `python` follows active VIRTUAL_ENV.
+    import sys
+    wrapper = tmp_path/'explicit_py.sh'
+    wrapper.write_text(f'#!/bin/sh\nEXPLICIT_SPEC_USED=1 exec "{sys.executable}" "$@"\n')
+    wrapper.chmod(0o755)
+    exp_spec = dict(argv=[str(wrapper), '-m', 'ipymini', '-f', '{connection_file}'], display_name='Explicit', language='python')
+    (kernels_dir/'Explicit').mkdir(parents=True)
+    (kernels_dir/'Explicit/kernel.json').write_text(json.dumps(exp_spec))
+    assert httpx.get(f'{gateway}/api/kernelspecs/explicit', timeout=10).json()['spec'] == exp_spec
+    re_ = httpx.post(f'{gateway}/api/kernels', json=dict(name='explicit'), timeout=90)
+    assert re_.status_code == 201
+    async with client(gateway, re_.json()['id']) as kc:
+        outs = await kc.exec_outs("import os; print(os.environ.get('EXPLICIT_SPEC_USED'))")
+        assert any(o.get('text', '').strip() == '1' for o in outs)
+    httpx.delete(f"{gateway}/api/kernels/{re_.json()['id']}", timeout=30)
     assert kernel['name'] == 'scratch' and kernel['language'] == 'python'
 
     # Duplicate names resolve by search-path order, then fall back to the user directory.

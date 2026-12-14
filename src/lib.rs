@@ -38,7 +38,7 @@ use std::process;
 use std::sync::{Arc, OnceLock};
 use term::Terminals;
 
-const USAGE: &str = "usage: jupygate [--host H] [--port N] [--port-file PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent] [--no-bootstrap]";
+const USAGE: &str = "usage: jupygate [--host H] [--port N] [--port-file PATH] [--unix-socket PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent] [--myenv] [--env-dir DIR] [--base PREFIX]";
 
 /// The gateway's own base URL, for its children: set once at bind, read at kernel spawn.
 pub static SELF_URL: OnceLock<String> = OnceLock::new();
@@ -99,7 +99,7 @@ impl McpBackend for AppState {
     }
 
     async fn create_kernel(&self, req: McpCreate, _caller: &Self::Caller) -> Result<McpKernel, String> {
-        Ok(self.kernels.create(req.into_launch_input().await?, None).await?.into())
+        Ok(self.kernels.create(req.into_launch_input(), None).await?.into())
     }
 
     async fn execute(
@@ -214,23 +214,25 @@ fn router(app: AppState) -> Router {
     server::with_auth(inner, app.token.clone(), app.trust_loopback)
 }
 
-#[tokio::main]
-pub async fn main() {
-    let args = server::cli_args(&service::JUPYGATE, |a| server::ServerOpts::parse(a.iter().cloned(), USAGE).map(|_| ()));
+pub fn main() {
+    let args = server::cli_args(&service::JUPYGATE, &bootstrap::JUPYGATE, |a| server::ServerOpts::parse(a.iter().cloned(), USAGE).map(|_| ()));
     let o = server::ServerOpts::parse(args, USAGE).unwrap_or_else(|e| { eprintln!("{e}"); process::exit(2) });
     let token = o.load_token().unwrap_or_else(|e| { eprintln!("{e}"); process::exit(2) });
     let root = std::path::absolute(&o.root).expect("absolute served root");
-    bootstrap::ensure(&root, o.no_bootstrap);
-    let kernels = Arc::new(Kernels::new(root.clone()));
-    let sessions = Arc::new(Sessions::new());
-    let terminals = Arc::new(Terminals::new(root.clone()));
-    let app = AppState { kernels, sessions, terminals, mcp: Arc::new(Mcp::default()), token, trust_loopback: o.trust_loopback, root: Arc::new(root) };
-    let (std_listener, _addr, self_url) = o.bind().expect("bind failed");
-    SELF_URL.set(self_url).expect("set once");
-    let cull_idle = o.cull_idle;
-    server::spawn_cull(app.clone(), move |a| async move { for kid in a.kernels.idle(cull_idle).await { a.delete_kernel(&kid).await; } });
-    let signal = server::shutdown_with_mcp(o.exit_with_parent, app.mcp.clone());
-    server::serve_router(std_listener, o.tls, &o.host, router(app.clone()), signal).await;
-    app.kernels.shutdown().await;
-    app.terminals.shutdown().await;
+    // Safety: main() is still single-threaded before starting the Tokio runtime.
+    unsafe { bootstrap::init_cli(&bootstrap::JUPYGATE, &o.bootstrap); }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(async move {
+        let kernels = Arc::new(Kernels::new(root.clone()));
+        let sessions = Arc::new(Sessions::new());
+        let terminals = Arc::new(Terminals::new(root.clone()));
+        let app = AppState { kernels, sessions, terminals, mcp: Arc::new(Mcp::default()), token, trust_loopback: o.trust_loopback, root: Arc::new(root) };
+        let (listener, self_url) = o.bind().expect("bind failed");
+        SELF_URL.set(self_url).expect("set once");
+        let cull_idle = o.cull_idle;
+        server::spawn_cull(app.clone(), move |a| async move { for kid in a.kernels.idle(cull_idle).await { a.delete_kernel(&kid).await; } });
+        let signal = server::shutdown_with_mcp(o.exit_with_parent, app.mcp.clone());
+        server::serve_router(listener, o.tls, o.host(), router(app.clone()), signal).await;
+        app.kernels.shutdown().await;
+        app.terminals.shutdown().await;
+    });
 }
