@@ -35,17 +35,17 @@ impl ServerOpts {
         args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&str, &mut dyn Iterator<Item = String>) -> Result<bool, String>
     ) -> Result<Self, String> {
         let root = env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-        let mut o = Self { host: None, port: None, port_file: None, unix_socket: None, token: None, token_file: None, trust_loopback: false,
-            tls: false, root, cull_idle: 0.0, exit_with_parent: false, bootstrap: BootstrapOpts::default() };
+        let mut o = Self { host: None, port: None, port_file: None, unix_socket: None, token: None, token_file: None, trust_loopback: false, tls: false, root,
+            cull_idle: 0.0, exit_with_parent: false, bootstrap: BootstrapOpts::default() };
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
             if extra(&a, &mut args)? || o.bootstrap.parse_flag(&a, &mut args, usage)? { continue; }
             let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{usage}"));
             match a.as_str() {
                 "--host" => o.host = Some(val()?), "--port" => o.port = Some(val()?.parse().map_err(|_| "--port must be a number".to_string())?),
-                "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()),
-                "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?),
-                "--trust-loopback" => o.trust_loopback = true, "--tls" => o.tls = true, "--root" => o.root = val()?.into(),
+                "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()), "--token" => o.token = Some(val()?),
+                "--token-file" => o.token_file = Some(val()?), "--trust-loopback" => o.trust_loopback = true, "--tls" => o.tls = true,
+                "--root" => o.root = val()?.into(),
                 "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds".to_string())?,
                 "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
                 _ => return Err(format!("unknown option {a}\n{usage}"))
@@ -77,30 +77,16 @@ pub fn cli_args(meta: &ServiceMeta, spec: &EnvSpec, validate: impl Fn(&[String])
     let mut args = env::args();
     let program = args.next().expect("argv[0]");
     let mut args = args.peekable();
-    match args.peek().map(String::as_str) {
-        Some("service") => {
-            args.next();
-            let rest: Vec<String> = args.collect();
-            match service::run(meta, spec, &program, &rest, |a| validate(&a)) {
-                Ok(code) => process::exit(code),
-                Err(e) => {
-                    eprintln!("{e}");
-                    process::exit(2);
-                }
-            }
+    let res = match args.peek().map(String::as_str) {
+        Some("service") => { args.next(); service::run(meta, spec, &program, &args.collect::<Vec<_>>(), |a| validate(&a)) }
+        Some("setup") => { args.next(); bootstrap::run_setup(spec, &args.collect::<Vec<_>>()) } _ => return args.collect()
+    };
+    match res {
+        Ok(code) => process::exit(code),
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(2);
         }
-        Some("setup") => {
-            args.next();
-            let rest: Vec<String> = args.collect();
-            match bootstrap::run_setup(spec, &rest) {
-                Ok(code) => process::exit(code),
-                Err(e) => {
-                    eprintln!("{e}");
-                    process::exit(2);
-                }
-            }
-        }
-        _ => args.collect(),
     }
 }
 
@@ -168,7 +154,8 @@ pub fn authorized(token: Option<&str>, trust_loopback: bool, is_local: bool, aut
 #[derive(Clone)]
 pub struct AuthConfig { pub token: Option<String>, pub trust_loopback: bool }
 
-#[derive(Clone, Copy)] struct UnixPeer;
+#[derive(Clone, Copy)]
+struct UnixPeer;
 
 async fn auth_mw(State(auth): State<Arc<AuthConfig>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let is_local = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| req.extensions().get::<UnixPeer>().is_some(), |c| is_loopback(c.0.ip()));
@@ -204,11 +191,12 @@ pub fn bind_unix(path: &Path) -> io::Result<(std::os::unix::net::UnixListener, P
     let path = std::path::absolute(path)?;
     if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p)?; }
     match fs::symlink_metadata(&path) {
-        Ok(m) if !m.file_type().is_socket() => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a Unix socket", path.display()))),
+        Ok(m) if !m.file_type().is_socket() => {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a Unix socket", path.display())));
+        }
         Ok(_) => match std::os::unix::net::UnixStream::connect(&path) {
             Ok(_) => return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("Unix socket {} is already in use", path.display()))),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?, Err(e) => return Err(e)
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),

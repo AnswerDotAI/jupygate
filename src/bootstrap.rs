@@ -57,10 +57,7 @@ pub(crate) fn venv_prefix(binary: &Path) -> Option<PathBuf> {
     prefix.join("pyvenv.cfg").is_file().then(|| prefix.to_path_buf())
 }
 
-struct Active { spec_dir: PathBuf, dirs: Vec<PathBuf> }
-static ACTIVE: OnceLock<Active> = OnceLock::new();
-
-pub(crate) fn active_path_dirs() -> Vec<PathBuf> { ACTIVE.get().map(|m| m.dirs.clone()).unwrap_or_default() }
+static MANAGED_SPEC_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn py_spec(prefix: &Path) -> Option<kernmini::KernelSpec> {
     let dir = prefix.join("share/jupyter/kernels").join(DEFAULT);
@@ -68,7 +65,7 @@ fn py_spec(prefix: &Path) -> Option<kernmini::KernelSpec> {
     Some(kernmini::KernelSpec { name: DEFAULT.into(), spec, dir })
 }
 
-pub fn managed_py() -> Option<kernmini::KernelSpec> { py_spec(&ACTIVE.get()?.spec_dir) }
+pub fn managed_py() -> Option<kernmini::KernelSpec> { py_spec(MANAGED_SPEC_DIR.get()?) }
 
 const UV_INSTALL: &str = "{ if command -v curl >/dev/null 2>&1; then curl -LsSf --connect-timeout 10 --max-time 60 https://astral.sh/uv/install.sh | sh; \
     elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=60 https://astral.sh/uv/install.sh | sh; \
@@ -157,9 +154,7 @@ pub fn ensure_env(spec: &EnvSpec, dir: &Path, base: Option<&Path>, refresh: bool
     if !fresh && (!venv() || installed() && !dir.join("bin/pip").is_file()) {
         return Err(format!("broken venv at {}; move it aside and restart or choose a new --env-dir", dir.display()));
     }
-    if let Some(b) = base {
-        run(Command::new(b.join("bin/python3")).args(["-I", "-m", "venv", "--system-site-packages"]).arg(dir), None)?;
-    } else {
+    if let Some(b) = base { run(Command::new(b.join("bin/python3")).args(["-I", "-m", "venv", "--system-site-packages"]).arg(dir), None)?; } else {
         let bin = ensure_uv(uv_dir(spec).as_deref())?;
         if fresh {
             run(uv(&bin).args(["--python-preference", "system", "venv", "--system-site-packages", "--python", &spec.python()]).arg(dir), None)?;
@@ -190,7 +185,7 @@ pub unsafe fn init_cli(spec: &EnvSpec, opts: &BootstrapOpts) {
         };
         let mut dirs = vec![dir.join("bin")];
         if opts.base.is_none() && let Some(d) = uv_dir(spec) { dirs.push(d); }
-        let _ = ACTIVE.set(Active { spec_dir: opts.base.clone().unwrap_or_else(|| dir.clone()), dirs: dirs.clone() });
+        let _ = MANAGED_SPEC_DIR.set(opts.base.clone().unwrap_or_else(|| dir.clone()));
         unsafe {
             env::set_var("VIRTUAL_ENV", dir);
             env::set_var("PIP_CONSTRAINT", &pins);

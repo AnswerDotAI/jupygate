@@ -15,6 +15,24 @@ fn refuses_foreign_environment() {
 }
 
 #[test]
+fn merge_caller_env_preserves_gateway_env_and_caller_exports() {
+    let caller = std::collections::HashMap::from([
+        ("VIRTUAL_ENV".into(), "/caller/venv".into()), ("CONDA_DEFAULT_ENV".into(), "base".into()), ("PYTHONPATH".into(), "/bad".into()),
+        ("PIP_CONSTRAINT".into(), "/bad".into()), ("UV_CONSTRAINT".into(), "/bad".into()), ("JUPYGATE_TOKEN".into(), "secret".into()),
+        ("JUPYGATE_AGENT".into(), "sub1".into()), ("MY_FLAG".into(), "ok".into()),
+        ("PATH".into(), env::join_paths(["/caller/venv/bin", "/custom/bin"]).unwrap().to_string_lossy().into_owned()),
+    ]);
+    let out = jupygate::mcp::merge_caller_env(Some(&caller)).unwrap();
+    for k in ["VIRTUAL_ENV", "CONDA_DEFAULT_ENV", "PYTHONPATH", "PIP_CONSTRAINT", "UV_CONSTRAINT", "JUPYGATE_TOKEN"] { assert!(!out.contains_key(k), "{k}"); }
+    assert_eq!(out["JUPYGATE_AGENT"], "sub1");
+    assert_eq!(out["MY_FLAG"], "ok");
+    let dirs: Vec<_> = env::split_paths(&out["PATH"]).collect();
+    assert!(!dirs.contains(&std::path::PathBuf::from("/caller/venv/bin")));
+    assert!(dirs.contains(&std::path::PathBuf::from("/custom/bin")));
+    if let Some(v) = env::var_os("VIRTUAL_ENV").filter(|v| !v.is_empty()) { assert_eq!(dirs[0], std::path::Path::new(&v).join("bin")); }
+}
+
+#[test]
 #[ignore = "slow: provisions a real uv environment"]
 fn real_uv_bootstrap_retry_and_explicit_refresh() {
     let tmp = env::temp_dir().join(format!("jupygate-life-{}", uuid::Uuid::new_v4()));

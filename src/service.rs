@@ -42,11 +42,7 @@ fn manager(meta: &ServiceMeta) -> Result<Manager> {
 
 fn home() -> Result<PathBuf> { env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "HOME is not set".into()) }
 
-fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
-    let path = path.as_ref();
-    if path.is_absolute() { Ok(path.to_path_buf()) }
-    else { env::current_dir().map(|p| p.join(path)).map_err(|e| format!("cannot read working directory: {e}")) }
-}
+fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> { std::path::absolute(path).map_err(|e| format!("cannot resolve path: {e}")) }
 
 fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> {
     let path = absolute(path)?;
@@ -79,12 +75,8 @@ fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[S
     if let Some(path) = &token_file { server.extend(["--token-file".into(), path.display().to_string()]); }
     if opts.myenv { server.push("--myenv".into()); }
     else { opts.env_dir = opts.explicit_dir(spec); }
-    for (flag, path) in [("--env-dir", &mut opts.env_dir), ("--base", &mut opts.base)] {
-        if let Some(p) = path {
-            *p = absolute(&*p)?;
-            server.extend([flag.into(), p.display().to_string()]);
-        }
-    }
+    if let Some(p) = &opts.env_dir { server.extend(["--env-dir".into(), absolute(p)?.display().to_string()]); }
+    if let Some(p) = &opts.base { server.extend(["--base".into(), p.display().to_string()]); }
     validate(server.clone())?;
     Ok(Config { workdir: existing(&workdir, "working directory", Path::is_dir)?, env_file, token_file, server })
 }
