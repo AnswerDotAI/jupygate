@@ -16,8 +16,9 @@ fn unix_socket_url_and_bind() {
     assert_eq!(bind_unix(&reg).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(&reg).unwrap(), "keep");
 
-    let sock = dir.0.join("rg.sock");
+    let sock = dir.0.join("priv/rg.sock");
     let (l1, abs) = bind_unix(&sock).unwrap();
+    assert_eq!(fs::metadata(abs.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(fs::metadata(&abs).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(bind_unix(&sock).unwrap_err().kind(), io::ErrorKind::AddrInUse);
     drop(l1);

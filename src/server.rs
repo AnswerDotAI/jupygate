@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -189,14 +189,18 @@ pub fn uds_url(path: &Path) -> String {
 pub fn bind_unix(path: &Path) -> io::Result<(std::os::unix::net::UnixListener, PathBuf)> {
     if path.as_os_str().is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "--unix-socket path cannot be empty")); }
     let path = std::path::absolute(path)?;
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p)?; }
+    if let Some(p) = path.parent() { fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?; }
     match fs::symlink_metadata(&path) {
         Ok(m) if !m.file_type().is_socket() => {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a Unix socket", path.display())));
         }
         Ok(_) => match std::os::unix::net::UnixStream::connect(&path) {
             Ok(_) => return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("Unix socket {} is already in use", path.display()))),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?, Err(e) => return Err(e)
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match fs::remove_file(&path) {
+                Ok(()) => {} Err(e) if e.kind() == io::ErrorKind::NotFound => {} Err(e) => return Err(e)
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -247,15 +251,16 @@ pub async fn serve_router(listener: Listener, tls: bool, host: &str, router: Rou
             }
         }
         Listener::Unix(std_listener, path) => {
+            let id = fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino()));
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let ul = tokio::net::UnixListener::from_std(std_listener).expect("unix listener");
             let mut srv = tokio::spawn(async move {
                 axum::serve(ul, router.layer(axum::Extension(UnixPeer))).with_graceful_shutdown(async { let _ = rx.await; }).await.expect("server failed");
             });
             signal.await;
+            if id.is_some() && fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino())) == id { let _ = fs::remove_file(&path); }
             let _ = tx.send(());
             if time::timeout(Duration::from_secs(5), &mut srv).await.is_err() { srv.abort(); }
-            let _ = fs::remove_file(&path);
         }
     }
 }
