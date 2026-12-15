@@ -226,7 +226,7 @@ pub fn main() {
         let sessions = Arc::new(Sessions::new());
         let terminals = Arc::new(Terminals::new(root.clone()));
         let app = AppState { kernels, sessions, terminals, mcp: Arc::new(Mcp::default()), token, trust_loopback: o.trust_loopback, root: Arc::new(root) };
-        let (listener, self_url) = o.bind().expect("bind failed");
+        let (listener, self_url) = o.bind().unwrap_or_else(|e| { eprintln!("bind failed: {e}"); process::exit(2) });
         SELF_URL.set(self_url).expect("set once");
         let cull_idle = o.cull_idle;
         server::spawn_cull(app.clone(), move |a| async move { for kid in a.kernels.idle(cull_idle).await { a.delete_kernel(&kid).await; } });
