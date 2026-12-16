@@ -31,14 +31,18 @@ pub fn decode_bytes(content: &str, format: Option<&str>) -> Result<Vec<u8>, Stri
     }
 }
 
-/// Write via a hidden sibling temp file, capture its metadata from the open file handle before rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
+/// Write via a hidden sibling temp file with optional Unix `mode` (subject to process umask), capture metadata from the open handle, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
+pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<fs::Metadata> {
     use std::io::Write;
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() && !parent.is_dir() { fs::create_dir_all(parent)?; }
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let res = (|| -> io::Result<fs::Metadata> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Some(m) = mode { opts.mode(m); }
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
         let md = f.metadata()?;
@@ -49,6 +53,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
     if res.is_err() { let _ = fs::remove_file(&tmp); }
     res
 }
+
+/// Write via a hidden sibling temp file, capture its metadata from the open file handle before rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> { atomic_write_mode(path, bytes, None) }
 
 /// `abs` itself if free, else the first free `stem_n.ext` (n = 1, 2, ...).
 pub fn unq_path(abs: &Path, mut occupied: impl FnMut(&Path) -> bool) -> PathBuf {

@@ -87,8 +87,6 @@ impl AppState {
 }
 
 impl McpBackend for AppState {
-    type Caller = ();
-
     async fn list_kernels(&self) -> Vec<McpKernel> { self.kernel_models().await.into_iter().map(Into::into).collect() }
 
     async fn get_kernel(&self, kid: &str) -> Option<McpKernel> { self.kernel_model(kid).await.map(Into::into) }
@@ -98,12 +96,9 @@ impl McpBackend for AppState {
         Some((gk.lifecycle.launch.name.clone(), gk.lifecycle.execution_state().await.to_string()))
     }
 
-    async fn create_kernel(&self, req: McpCreate, _caller: &Self::Caller) -> Result<McpKernel, String> {
-        Ok(self.kernels.create(req.into_launch_input(), None).await?.into())
-    }
+    async fn create_kernel(&self, req: McpCreate) -> Result<McpKernel, String> { Ok(self.kernels.create(req.into_launch_input(), None).await?.into()) }
 
-    async fn execute(
-        &self, kid: &str, code: &str, _caller: &Self::Caller, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<Vec<session::Msg>, String> {
+    async fn execute(&self, kid: &str, code: &str, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<Vec<session::Msg>, String> {
         let gk = self.kernels.get(kid).await.ok_or("kernel disappeared")?;
         let core = gk.core();
         gk.lifecycle.mcp_execute(code, cancel, |sid, msg| async move { core.handle_message(&sid, msg).await }, self.kernels.interrupt(kid)).await
@@ -111,11 +106,11 @@ impl McpBackend for AppState {
 
     async fn delete_kernel(&self, kid: &str) -> bool { self.delete_kernel(kid).await }
 
-    async fn restart_kernel(&self, kid: &str, _caller: &Self::Caller) -> Option<Result<McpKernel, String>> {
+    async fn restart_kernel(&self, kid: &str) -> Option<Result<McpKernel, String>> {
         Some(self.restart_kernel(kid).await?.map(Into::into).map_err(gateway::RestartError::into_message))
     }
 
-    async fn interrupt_kernel(&self, kid: &str, _caller: &Self::Caller) -> Option<Result<(), String>> { self.kernels.interrupt(kid).await }
+    async fn interrupt_kernel(&self, kid: &str) -> Option<Result<(), String>> { self.kernels.interrupt(kid).await }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]

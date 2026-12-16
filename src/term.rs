@@ -17,26 +17,22 @@ use tokio::sync::watch;
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct TermModel { pub name: String, pub alive: bool, pub last_activity: String }
 
-/// Optional host binding attached to a live terminal entry (e.g. Solveit dialog path and caller scope).
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct TermBinding { pub path: Option<String>, pub scope: Option<String> }
-
 /// One pty session: the core's change hook wakes a tokio `watch` channel, which is the whole asyncio bridge - no event loop machinery crosses the thread boundary.
 pub struct TermSession {
-    pub name: String, pub core: PtyCore, pub binding: TermBinding, changed: watch::Sender<()>,
+    pub name: String, pub core: PtyCore, pub path: Option<String>, changed: watch::Sender<()>,
     /// How many websocket clients are attached
     attached: AtomicUsize,
 }
 
 impl TermSession {
     fn new(
-        name: &str, argv: &[String], cwd: Option<&str>, env: HashMap<String, String>, rows: u16, cols: u16, binding: TermBinding
+        name: &str, argv: &[String], cwd: Option<&str>, env: HashMap<String, String>, rows: u16, cols: u16, path: Option<String>
     ) -> std::io::Result<Arc<TermSession>> {
         let core = PtyCore::spawn(argv, cwd, Some(&env), rows, cols, 1_000_000)?;
         let (tx, _) = watch::channel(());
         let hook = tx.clone();
         core.set_callback(Arc::new(move || { let _ = hook.send(()); }));
-        Ok(Arc::new(TermSession { name: name.into(), core, binding, changed: tx, attached: AtomicUsize::new(0) }))
+        Ok(Arc::new(TermSession { name: name.into(), core, path, changed: tx, attached: AtomicUsize::new(0) }))
     }
 
     pub fn subscribe(&self) -> watch::Receiver<()> { self.changed.subscribe() }
@@ -66,7 +62,7 @@ fn default_argv() -> Vec<String> { vec![std::env::var("SHELL").unwrap_or_else(|_
 impl Terminals {
     pub fn new(root: PathBuf) -> Terminals { Terminals { terms: Arc::new(Mutex::new(HashMap::new())), argv: default_argv(), root, next: AtomicUsize::new(1) } }
 
-    fn spawn_locked(&self, terms: &mut HashMap<String, Arc<TermSession>>, body: TermCreateBody, binding: TermBinding) -> std::io::Result<Arc<TermSession>> {
+    fn spawn_locked(&self, terms: &mut HashMap<String, Arc<TermSession>>, body: TermCreateBody, path: Option<String>) -> std::io::Result<Arc<TermSession>> {
         let name = body.name.unwrap_or_else(|| {
             loop { let n = self.next.fetch_add(1, Ordering::Relaxed).to_string(); if !terms.contains_key(&n) { break n; } }
         });
@@ -74,11 +70,13 @@ impl Terminals {
         let (mut env, mut appendenv) = (body.env, body.appendenv);
         let mut rc_guard = RemoveDirOnDrop(None);
         if let Some(rc) = &body.rc {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
             let rcdir = env::temp_dir().join(format!("jupygate-rc-{}", uuid::Uuid::new_v4().simple()));
-            fs::create_dir_all(&rcdir)?;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&rcdir)?;
             rc_guard.0 = Some(rcdir.clone());
             let rcfile = rcdir.join(".zshrc"); // one name serves bash (--rcfile {rcfile}) and zsh (ZDOTDIR={rcdir})
-            fs::write(&rcfile, rc)?;
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&rcfile)?.write_all(rc.as_bytes())?;
             let subst = |s: &str| s.replace("{rcfile}", &rcfile.to_string_lossy()).replace("{rcdir}", &rcdir.to_string_lossy());
             argv = argv.iter().map(|a| subst(a)).collect();
             for m in [&mut env, &mut appendenv].into_iter().flatten() { for v in m.values_mut() { *v = subst(v) } }
@@ -87,7 +85,7 @@ impl Terminals {
         let mut full_env: HashMap<String, String> = env.unwrap_or_else(|| env::vars().collect());
         full_env.extend(appendenv.unwrap_or_default());
         let cwd = paths::process_cwd(&self.root, body.cwd.as_deref(), None)?;
-        let t = TermSession::new(&name, &argv, cwd.as_deref().and_then(|p| p.to_str()), full_env, body.rows.unwrap_or(24), body.cols.unwrap_or(80), binding)?;
+        let t = TermSession::new(&name, &argv, cwd.as_deref().and_then(|p| p.to_str()), full_env, body.rows.unwrap_or(24), body.cols.unwrap_or(80), path)?;
         if let Some(rcdir) = rc_guard.0.take() { t.core.set_cleanup_dir(rcdir); }
         terms.insert(name, t.clone());
         let (registry, session) = (self.terms.clone(), t.clone());
@@ -109,22 +107,18 @@ impl Terminals {
     pub fn create(&self, body: TermCreateBody) -> std::io::Result<Arc<TermSession>> {
         let mut terms = self.lock_live();
         if let Some(name) = body.name.as_deref() && let Some(t) = terms.get(name) { return Ok(t.clone()); }
-        self.spawn_locked(&mut terms, body, TermBinding::default())
+        self.spawn_locked(&mut terms, body, None)
     }
 
-    /// Atomically reuse a live terminal matching `(binding.path, binding.scope)` or `(name, binding.scope)`, reject a cross-scope name collision with 409, or invoke `build` and spawn a bound terminal.
+    /// Atomically reuse a live terminal matching `path` or `name`, or invoke `build` and spawn a bound terminal.
     pub fn create_bound(
-        &self, name: Option<&str>, binding: TermBinding, build: impl FnOnce() -> Result<TermCreateBody, (StatusCode, String)>
+        &self, name: Option<&str>, path: Option<String>, build: impl FnOnce() -> Result<TermCreateBody, (StatusCode, String)>
     ) -> Result<Arc<TermSession>, (StatusCode, String)> {
         let mut terms = self.lock_live();
-        if let Some(p) = binding.path.as_deref()
-            && let Some(t) = terms.values().find(|t| t.binding.path.as_deref() == Some(p) && t.binding.scope == binding.scope) { return Ok(t.clone()); }
-        if let Some(n) = name && let Some(t) = terms.get(n) {
-            if t.binding.scope != binding.scope { return Err((StatusCode::CONFLICT, "terminal name belongs to another caller".into())); }
-            return Ok(t.clone());
-        }
+        if let Some(p) = path.as_deref() && let Some(t) = terms.values().find(|t| t.path.as_deref() == Some(p)) { return Ok(t.clone()); }
+        if let Some(n) = name && let Some(t) = terms.get(n) { return Ok(t.clone()); }
         let body = build()?;
-        self.spawn_locked(&mut terms, body, binding).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed to start: {e}")))
+        self.spawn_locked(&mut terms, body, path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed to start: {e}")))
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<TermSession>> { self.lock_live().get(name).cloned() }

@@ -35,19 +35,17 @@ pub struct LaunchInput {
 }
 
 /// Typed per-spawn inputs supplied by the host on initial start and every restart.
-pub struct SpawnContext {
-    pub path: Option<String>, pub self_url: Option<String>, pub caller_secrets: Option<HashMap<String, String>>, pub conn_prefix: &'static str
-}
+pub struct SpawnContext { pub path: Option<String>, pub self_url: Option<String>, pub secrets: Option<HashMap<String, String>>, pub conn_prefix: &'static str }
 
 /// Resolved kernel launch recipe: fixed at creation and replayed on every restart.
 #[derive(Clone)]
 pub struct Launch {
     pub name: String, pub argv: Vec<String>,
-    /// The kernelspec's `env`, merged before caller secrets and `appendenv`.
+    /// The kernelspec's `env`, merged before saved secrets and `appendenv`.
     pub ks_env: HashMap<String, String>,
     /// Explicit base environment replacement (`env`), if requested.
     pub env: Option<HashMap<String, String>>,
-    /// Explicit environment overlay (`appendenv`), winning over kernelspec env and caller secrets.
+    /// Explicit environment overlay (`appendenv`), winning over kernelspec env and saved secrets.
     pub appendenv: HashMap<String, String>,
     /// Explicit working directory override (`cwd`); `None` derives from path or served root.
     pub cwd: Option<String>, pub message_interrupt: bool, pub cull_idle: Option<f64>, pub launcher: Option<String>,
@@ -71,13 +69,13 @@ impl Launch {
             launcher: input.launcher })
     }
 
-    /// Spawn a process from this recipe with per-spawn path, gateway URL, and optional caller secrets.
-    /// Precedence: inherited -> `ks_env` -> `caller_secrets` -> `env` -> `appendenv` -> `JUPYGATE_*`.
+    /// Spawn a process from this recipe with per-spawn path, gateway URL, and optional saved secrets.
+    /// Precedence: inherited -> `ks_env` -> `secrets` -> `env` -> `appendenv` -> `JUPYGATE_*`.
     pub fn spawn_with(&self, root: &Path, kid: &str, ctx: &SpawnContext) -> std::io::Result<KernelProc> {
         let env_cwd = self.env.as_ref().and_then(|e| e.get("KERNEL_WORKING_DIR")).map(String::as_str).filter(|s| !s.is_empty());
         let cwd = paths::process_cwd(root, self.cwd.as_deref().or(env_cwd), ctx.path.as_deref())?;
         let mut appendenv = self.ks_env.clone();
-        if let Some(secrets) = ctx.caller_secrets.as_ref() { appendenv.extend(secrets.iter().map(|(k, v)| (k.clone(), v.clone()))); }
+        if let Some(secrets) = ctx.secrets.as_ref() { appendenv.extend(secrets.iter().map(|(k, v)| (k.clone(), v.clone()))); }
         if let Some(env) = self.env.as_ref() { appendenv.extend(env.iter().map(|(k, v)| (k.clone(), v.clone()))); }
         appendenv.extend(self.appendenv.iter().map(|(k, v)| (k.clone(), v.clone())));
         let url = ctx.self_url.as_deref().or_else(|| crate::SELF_URL.get().map(String::as_str));
@@ -541,9 +539,7 @@ impl KernelMux {
 
 impl KernelEntry for KernelMux {
     fn core(&self) -> &Arc<MuxCore> { &self.core }
-    fn spawn_context(&self) -> std::io::Result<SpawnContext> {
-        Ok(SpawnContext { path: self.path(), self_url: None, caller_secrets: None, conn_prefix: "jupygate" })
-    }
+    fn spawn_context(&self) -> std::io::Result<SpawnContext> { Ok(SpawnContext { path: self.path(), self_url: None, secrets: None, conn_prefix: "jupygate" }) }
 }
 
 pub type GatewayKernel = ManagedKernel<KernelMux>;

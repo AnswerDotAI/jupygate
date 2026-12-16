@@ -65,8 +65,6 @@ impl McpCreate {
 
 /// Minimal gateway kernel operations required by `/mcp` (shared by `jupygate` and `rustygate`).
 pub trait McpBackend: Send + Sync {
-    type Caller: Clone + Send + Sync;
-
     fn list_kernels(&self) -> impl Future<Output = Vec<McpKernel>> + Send;
     fn get_kernel(&self, kid: &str) -> impl Future<Output = Option<McpKernel>> + Send;
 
@@ -74,15 +72,14 @@ pub trait McpBackend: Send + Sync {
         async move { self.get_kernel(kid).await.map(|m| (m.name, m.execution_state)) }
     }
 
-    fn create_kernel(&self, req: McpCreate, caller: &Self::Caller) -> impl Future<Output = Result<McpKernel, String>> + Send;
+    fn create_kernel(&self, req: McpCreate) -> impl Future<Output = Result<McpKernel, String>> + Send;
 
     /// Serialize per-kernel MCP execution, honor `cancel` before submission (without interrupting) and during execution (interrupting before releasing the execution lock).
-    fn execute(
-        &self, kid: &str, code: &str, caller: &Self::Caller, cancel: &mut watch::Receiver<bool>) -> impl Future<Output = Result<Vec<Msg>, String>> + Send;
+    fn execute(&self, kid: &str, code: &str, cancel: &mut watch::Receiver<bool>) -> impl Future<Output = Result<Vec<Msg>, String>> + Send;
 
     fn delete_kernel(&self, kid: &str) -> impl Future<Output = bool> + Send;
-    fn restart_kernel(&self, kid: &str, caller: &Self::Caller) -> impl Future<Output = Option<Result<McpKernel, String>>> + Send;
-    fn interrupt_kernel(&self, kid: &str, caller: &Self::Caller) -> impl Future<Output = Option<Result<(), String>>> + Send;
+    fn restart_kernel(&self, kid: &str) -> impl Future<Output = Option<Result<McpKernel, String>>> + Send;
+    fn interrupt_kernel(&self, kid: &str) -> impl Future<Output = Option<Result<(), String>>> + Send;
 }
 
 struct McpSession {
@@ -355,23 +352,22 @@ impl Mcp {
         Ok(kid)
     }
 
-    async fn run_startup<B: McpBackend>(&self, backend: &B, sid: &str, m: &McpKernel, caller: &B::Caller) -> Result<Vec<Msg>, String> {
+    async fn run_startup<B: McpBackend>(&self, backend: &B, sid: &str, m: &McpKernel) -> Result<Vec<Msg>, String> {
         let d = self.defaults(sid).await;
         let Some(src) = d.startup.as_deref() else { return Ok(vec![]); };
         if m.language != "python" { return Ok(vec![]); }
         let mut cancel = self.session_cancel(sid).await.ok_or("MCP session ended")?;
-        let msgs = backend.execute(&m.id, src, caller, &mut cancel).await?;
+        let msgs = backend.execute(&m.id, src, &mut cancel).await?;
         match startup_error(&msgs) { Some(err) => Err(err), None => Ok(msgs) }
     }
 
     /// Create a kernel for `sid`, run MCP session Python startup if configured, record it for autoclose, then select it. Returns `(kid, rendered_blocks)`.
-    async fn open<B: McpBackend>(
-        &self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>, caller: &B::Caller) -> Result<(String, Vec<Value>), String> {
+    async fn open<B: McpBackend>(&self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>) -> Result<(String, Vec<Value>), String> {
         let d = self.defaults(sid).await;
         let req = McpCreate { kernel: kernel.to_string(), cwd: cwd.map(String::from).or_else(|| d.cwd.clone()), appendenv: merge_caller_env(d.env.as_ref()),
             launcher: "mcp" };
-        let m = backend.create_kernel(req, caller).await?;
-        let startup_msgs = match self.run_startup(backend, sid, &m, caller).await {
+        let m = backend.create_kernel(req).await?;
+        let startup_msgs = match self.run_startup(backend, sid, &m).await {
             Ok(msgs) => msgs, Err(e) => { backend.delete_kernel(&m.id).await; return Err(e); }
         };
         if !self.record_made(sid, &m.id, autoclose).await { if autoclose { backend.delete_kernel(&m.id).await; } return Err("MCP session ended".into()); }
@@ -382,20 +378,19 @@ impl Mcp {
     }
 
     /// Run `code` directly on the session's current kernel ID.
-    async fn execute<B: McpBackend>(
-        &self, backend: &B, sid: &str, args: &Map<String, Value>, cancel: &mut watch::Receiver<bool>, caller: &B::Caller) -> Result<Value, String> {
+    async fn execute<B: McpBackend>(&self, backend: &B, sid: &str, args: &Map<String, Value>, cancel: &mut watch::Receiver<bool>) -> Result<Value, String> {
         let code = arg(args, "code")?.ok_or("missing required argument code")?;
         let kid = self.current(sid).await.ok_or(NO_CURRENT)?;
         match backend.kernel_state(&kid).await {
             Some((_, state)) if !live_state(&state) => return Err(format!("kernel {kid} is {state}")),
             None => { self.clear_kernel(&kid).await; return Err(NO_CURRENT.into()); } Some(_) => {}
         }
-        let output = backend.execute(&kid, code, caller, cancel).await?;
+        let output = backend.execute(&kid, code, cancel).await?;
         Ok(tool_result(render_output(&output), false))
     }
 
     async fn call_tool<B: McpBackend>(
-        &self, backend: &B, sid: &str, name: &str, args: &Map<String, Value>, cwd: Option<&str>, cancel: Option<&mut watch::Receiver<bool>>, caller: &B::Caller
+        &self, backend: &B, sid: &str, name: &str, args: &Map<String, Value>, cwd: Option<&str>, cancel: Option<&mut watch::Receiver<bool>>
     ) -> Result<Value, String> {
         match name {
             "list_kernels" => {
@@ -416,7 +411,7 @@ impl Mcp {
             "create" => {
                 let kernel = required_arg(args, "kernel")?;
                 let autoclose = bool_arg(args, "autoclose")?.unwrap_or(true);
-                let (_, blocks) = self.open(backend, sid, kernel, autoclose, cwd, caller).await?;
+                let (_, blocks) = self.open(backend, sid, kernel, autoclose, cwd).await?;
                 Ok(tool_result(blocks, false))
             }
             "use_kernel" => {
@@ -430,14 +425,14 @@ impl Mcp {
                 self.clear_kernel(&kid).await;
                 Ok(text_result(format!("deleted kernel {kid}")))
             }
-            "exec" => self.execute(backend, sid, args, cancel.expect("execution calls register cancellation"), caller).await,
+            "exec" => self.execute(backend, sid, args, cancel.expect("execution calls register cancellation")).await,
             "restart" => {
                 let kid = self.target_id(backend, sid, arg(args, "kernel")?).await?;
                 let quiet = self.defaults(sid).await.quiet;
                 let owned = self.is_made(sid, &kid).await;
-                match backend.restart_kernel(&kid, caller).await {
+                match backend.restart_kernel(&kid).await {
                     Some(Ok(m)) => {
-                        let startup_msgs = if owned { self.run_startup(backend, sid, &m, caller).await? } else { vec![] };
+                        let startup_msgs = if owned { self.run_startup(backend, sid, &m).await? } else { vec![] };
                         let startup = if quiet { vec![] } else { render_output(&startup_msgs) };
                         Ok(tool_result(stacked([vec![text_block(format!("restarted kernel {kid}"))], startup].concat()), false))
                     }
@@ -447,14 +442,14 @@ impl Mcp {
             }
             "interrupt" => {
                 let kid = self.target_id(backend, sid, arg(args, "kernel")?).await?;
-                backend.interrupt_kernel(&kid, caller).await.ok_or("kernel disappeared")??;
+                backend.interrupt_kernel(&kid).await.ok_or("kernel disappeared")??;
                 Ok(text_result(format!("interrupt sent to kernel {kid}")))
             }
             _ => Err(format!("unknown tool {name:?}")),
         }
     }
 
-    pub async fn handle_post<B: McpBackend>(&self, backend: &B, headers: HeaderMap, caller: B::Caller, msg: Value) -> Response {
+    pub async fn handle_post<B: McpBackend>(&self, backend: &B, headers: HeaderMap, msg: Value) -> Response {
         let (id, method) = match envelope(&headers, &msg) { Ok(v) => v, Err(e) => return e };
         if method == "initialize" {
             if msg.pointer("/params/rustygate").is_some() {
@@ -505,7 +500,7 @@ impl Mcp {
                     (true, None) => return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32600, "tools/call needs a string or number id"), None),
                     (false, _) => None,
                 };
-                let result = self.call_tool(backend, sid, name, &args, cwd.as_deref(), cancel.as_mut(), &caller).await;
+                let result = self.call_tool(backend, sid, name, &args, cwd.as_deref(), cancel.as_mut()).await;
                 if let Some(request) = &request && cancel.is_some() { self.end_request(sid, request).await; }
                 if cancel.as_ref().is_some_and(|rx| *rx.borrow()) { return StatusCode::ACCEPTED.into_response(); }
                 let result = match result { Ok(v) => v, Err(e) => error_result(e) };
@@ -533,19 +528,13 @@ fn render_output(msgs: &[Msg]) -> Vec<Value> {
 }
 
 /// Host hook allowing both `jupygate` and `rustygate` to mount the shared `/mcp` routes.
-pub trait McpHost: McpBackend + Clone + 'static
-where
-    Self::Caller: axum::extract::FromRequestParts<Self>,
-{ fn mcp(&self) -> &Mcp; }
+pub trait McpHost: McpBackend + Clone + 'static { fn mcp(&self) -> &Mcp; }
 
-async fn post<S: McpHost>(State(app): State<S>, headers: HeaderMap, caller: S::Caller, Body(msg): Body<Value>) -> Response where
-    S::Caller: axum::extract::FromRequestParts<S> { app.mcp().handle_post(&app, headers, caller, msg).await }
+async fn post<S: McpHost>(State(app): State<S>, headers: HeaderMap, Body(msg): Body<Value>) -> Response { app.mcp().handle_post(&app, headers, msg).await }
 
-async fn delete_session<S: McpHost>(State(app): State<S>, headers: HeaderMap) -> Response where S::Caller: axum::extract::FromRequestParts<S> {
-    app.mcp().handle_delete(&app, headers).await
-}
+async fn delete_session<S: McpHost>(State(app): State<S>, headers: HeaderMap) -> Response { app.mcp().handle_delete(&app, headers).await }
 
-pub fn routes<S: McpHost>() -> crate::openapi::RouteSet<S> where S::Caller: axum::extract::FromRequestParts<S> {
+pub fn routes<S: McpHost>() -> crate::openapi::RouteSet<S> {
     use crate::openapi::{Route, RouteSet};
     RouteSet { router: axum::Router::new().route("/mcp", axum::routing::post(post::<S>).delete(delete_session::<S>)), routes: vec![
         Route { method: "post", path: "/mcp", handler: concat!(module_path!(), "::post"), public: false, query: None, body: None, ret: None },
