@@ -1,17 +1,16 @@
 "Kernel lifecycle as whole-life stories: restarts (fast, ws-preserving, repeatable, failed, and cancellable on delete), env vars, and independent direct creates."
-import os, stat, tempfile, time
+import os, stat, time
 from ast import literal_eval
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import httpx, pytest
 from jupywire.session import Session, to_frame
 from jupywire.route import JmsgQueues
 from helpers import _connect, _exec, _recv_until, client
 
 
-def test_restart_story(gateway, files_root):
+def test_restart_story(gateway, files_root, tmp_path):
     "Restarting a busy kernel is fast and id-preserving, the same ws still drives the new process, a second restart works too, and a restart whose respawn fails removes the kernel entry."
-    script = Path(tempfile.mkdtemp())/'k.sh'
+    script = tmp_path/'k.sh'
     script.write_text('#!/bin/sh\nset -e\n'
         "python -c 'import os, urllib.request; urllib.request.urlopen(os.environ[\"JUPYGATE_URL\"] + \"/api/kernels\", timeout=3)'\n"
         'exec python -m ipymini -f "$1"\n')
@@ -27,9 +26,14 @@ def test_restart_story(gateway, files_root):
     ses = Session(key=b'x')
     try:
         with _connect(gateway, kid, ses) as ws:
-            ws.send(to_frame(_exec(ses, 'import os; (os.getcwd(), os.environ["JUPYGATE_ROOT"], os.environ["JUPYGATE_KERNEL_ID"], os.environ["JUPYGATE_KERNEL_PATH"])')))
-            m = _recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_result')
-            assert literal_eval(m['content']['data']['text/plain']) == (str((files_root/'proj').resolve()), str(files_root), kid, 'proj/restart.ipynb')
+            def result(code):
+                ws.send(to_frame(_exec(ses, code)))
+                msg = _recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_result')
+                return literal_eval(msg['content']['data']['text/plain'])
+
+            probe = 'import os; (os.getcwd(), os.environ["JUPYGATE_ROOT"], os.environ["JUPYGATE_KERNEL_ID"], os.environ["JUPYGATE_KERNEL_PATH"])'
+            expected = (str((files_root/'proj').resolve()), str(files_root), kid, 'proj/restart.ipynb')
+            assert result(probe) == expected
             ws.send(to_frame(_exec(ses, 'import time\nwhile True: time.sleep(0.05)')))
             _recv_until(ws, lambda m: m['header']['msg_type'] == 'status' and m['content'].get('execution_state') == 'busy')
             t0 = time.monotonic()
@@ -45,14 +49,9 @@ def test_restart_story(gateway, files_root):
             assert r.status_code == 200 and r.json()['id'] == kid
             assert r.json()['execution_state'] == 'idle' and r.json()['unresponsive'] is False and r.json()['execution_lost'] is False
             assert elapsed < 4, f'restart took {elapsed:.1f}s: the graceful path was missed'
-            ws.send(to_frame(_exec(ses, '6*7')))
-            m = _recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_result')
-            assert m['content']['data']['text/plain'] == '42'
-            ws.send(to_frame(_exec(ses, 'import os; (os.getcwd(), os.environ["JUPYGATE_ROOT"], os.environ["JUPYGATE_KERNEL_ID"], os.environ["JUPYGATE_KERNEL_PATH"])')))
-            m = _recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_result')
-            assert literal_eval(m['content']['data']['text/plain']) == (str((files_root/'proj').resolve()), str(files_root), kid, 'proj/restart.ipynb')
-            ws.send(to_frame(_exec(ses, 'import subprocess, sys; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]).pid')))
-            child_pid = int(_recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_result')['content']['data']['text/plain'])
+            assert result('6*7') == 42
+            assert result(probe) == expected
+            child_pid = result('import subprocess, sys; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]).pid')
             assert httpx.post(f'{gateway}/api/kernels/{kid}/restart', timeout=30).status_code == 200
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
@@ -68,7 +67,7 @@ def test_restart_story(gateway, files_root):
         httpx.delete(f'{gateway}/api/kernels/{kid}', timeout=30)
 
 
-async def test_independent_creates_death_and_delete_during_restart(gateway, files_root):
+async def test_independent_creates_death_and_delete_during_restart(gateway, files_root, tmp_path):
     "Two direct POST /api/kernels with the same path create independent kernels; death is broadcast and shows in the model; DELETE cancels a hung restart promptly without waiting for startup timeout."
     # Kernel launchers can outlive their sockets while cleaning up.
     launch = dict(path='pf.ipynb', argv=['sh', '-c', 'python -m ipymini -f "$1"; sleep 3', 'sh', '{connection_file}'])
@@ -92,7 +91,7 @@ async def test_independent_creates_death_and_delete_during_restart(gateway, file
         assert httpx.get(f'{gateway}/api/kernels/{kid2}', timeout=10).json()['execution_state'] == 'idle'
 
         # Delete cancels a hung restart immediately instead of blocking on START_TIMEOUT.
-        flag = Path(tempfile.mkdtemp())/'hang'
+        flag = tmp_path/'hang'
         script = flag.parent/'slow_restart.sh'
         script.write_text(f'#!/bin/sh\nif [ -f "{flag}" ]; then sleep 60; fi\nexec python -m ipymini -f "$1"\n')
         script.chmod(script.stat().st_mode | stat.S_IEXEC)

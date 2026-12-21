@@ -15,7 +15,7 @@ def client(gateway, kid, key=b'x'):
 
 
 def test_messaging_story(gateway, shared_kernel):
-    "Clients share a kernel through the websocket mux. Each gets its own replies and answers its own `input()`. An interrupt on the control channel stops a cell, a resent frame is dropped as a replay, large binary buffers survive both ways, and messages keep their key order. A new kernel is ready within 3 seconds."
+    "Clients share a kernel through the websocket mux. Each gets its own replies and answers its own `input()`."
     kid = shared_kernel
     # Two clients' `input()`s wait at once, and each `input_reply`, sent without a parent, answers its own cell.
     with client(gateway, kid, b'a') as (sa, wa), client(gateway, kid, b'b') as (sb, wb):
@@ -43,12 +43,15 @@ def test_messaging_story(gateway, shared_kernel):
         assert _recv_until(wb, lambda m: m['header']['msg_type']=='stream')['content']['text'].strip() == 'alpha beta'
     # Interleaved executes from two clients: every reply reaches its sender only.
     with client(gateway, kid, b'a') as (sa, wa), client(gateway, kid, b'b') as (sb, wb):
-        for fa, fb in zip([to_frame(_exec(sa, f"{i}+{i}")) for i in range(5)], [to_frame(_exec(sb, f"{i}*{i}")) for i in range(5)]):
-            wa.send(fa)
-            wb.send(fb)
+        for i in range(5):
+            wa.send(to_frame(_exec(sa, f'{i}+{i}')))
+            wb.send(to_frame(_exec(sb, f'{i}*{i}')))
         for ws, ses in ((wa, sa), (wb, sb)):
             for _ in range(5): assert _recv_until(ws, lambda m: m['channel']=='shell')['parent_header']['session'] == ses.session
 
+
+def test_messaging_replies(gateway, shared_kernel):
+    kid = shared_kernel
     # An `interrupt_request` on the control channel, through the mux, stops a running cell.
     with client(gateway, kid) as (ses, ws):
         ws.send(to_frame(_exec(ses, "import time\nwhile True: time.sleep(0.05)")))
@@ -90,12 +93,12 @@ get_ipython().kernel.comm_manager.register_target('echo', _echo)'''
     # Messages keep their key insertion order, so user_expressions run in order.
     with client(gateway, kid) as (ses, ws):
         exprs = {'__res': 'v', '__del': "globals().pop('v', None)"}
-        msg = ses.msg('execute_request', dict(code='v = 42', silent=False, store_history=False,
-            user_expressions=exprs, allow_stdin=False, stop_on_error=False))
-        msg['channel'] = 'shell'
-        ws.send(to_frame(msg))
+        ws.send(to_frame(_exec(ses, 'v = 42', user_expressions=exprs, store_history=False, allow_stdin=False)))
         ue = _recv_until(ws, lambda m: m['header']['msg_type'] == 'execute_reply')['content']['user_expressions']
         assert ue['__res']['status'] == 'ok' and ue['__res']['data']['text/plain'] == '42', ue
+
+def test_session_binding(gateway, shared_kernel):
+    kid = shared_kernel
     # Omitted `?session_id=` binds once to wire `header.session` and gets a single IOPub copy;
     # explicit `?session_id=` mismatch, headerless frames, and cross-origin WS upgrades are rejected.
     ws_url = gateway.replace('http', 'ws', 1)
@@ -137,7 +140,8 @@ get_ipython().kernel.comm_manager.register_target('echo', _echo)'''
             res = _recv_until(new_ws, lambda m: m['header']['msg_type'] == 'execute_result' and m['parent_header'].get('msg_id') == follow['header']['msg_id'])
             assert res['content']['data']['text/plain'] == '18'
 
-    # A new kernel is ready within 3 seconds.
+
+def test_new_kernel_ready(gateway):
     t0 = time.monotonic()
     new = _new_kernel(gateway)
     elapsed = time.monotonic() - t0

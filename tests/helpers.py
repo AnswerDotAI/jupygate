@@ -14,8 +14,8 @@ def _connect(base, kid, ses):
 
 
 def _exec(ses, code, **kw):
-    msg = ses.msg('execute_request', dict(code=code, silent=False, store_history=True,
-        user_expressions={}, allow_stdin=True, stop_on_error=False, **kw))
+    content = dict(code=code, silent=False, store_history=True, user_expressions={}, allow_stdin=True, stop_on_error=False)
+    msg = ses.msg('execute_request', content | kw)
     msg['channel'] = 'shell'
     return msg
 
