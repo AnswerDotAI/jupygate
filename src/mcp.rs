@@ -397,16 +397,15 @@ impl Mcp {
                 let current = self.current(sid).await;
                 let mut ms = backend.list_kernels().await;
                 ms.sort_by(|a, b| a.id.cmp(&b.id));
-                if ms.is_empty() { return Ok(text_result("no kernels")); }
-                let lines = ms.into_iter().map(|m| {
+                let mut current_kernel = None;
+                let lines = ms.iter().map(|m| {
                     let path = m.path.as_deref().map(|p| format!("  path={p}")).unwrap_or_default();
-                    let cur = if current.as_deref() == Some(&m.id) { "  <- current" } else { "" };
+                    let cur = if current.as_deref() == Some(&m.id) { current_kernel = Some(&m.name); "  <- current" } else { "" };
                     format!("{}  {}  kernel={}  language={}  connections={}{path}{cur}", m.id, m.execution_state, m.name, m.language, m.connections)
-                }).collect::<Vec<_>>().join(
-                        "
-",
-                    );
-                Ok(text_result(lines))
+                }).collect::<Vec<_>>();
+                let mut result = text_result(if lines.is_empty() { "no kernels".into() } else { lines.join("\n") });
+                result["_meta"] = json!({"current_kernel": current_kernel});
+                Ok(result)
             }
             "create" => {
                 let kernel = required_arg(args, "kernel")?;
