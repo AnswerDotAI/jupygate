@@ -90,6 +90,9 @@ print('end')""")
         assert r.headers['mcp-session-id'] == s1.sid
         assert s1.exec('x') == '40', 'reinitializing a known MCP session lost its current kernel'
 
+        for session, expected in ((s1, 'py'), (s2, None)):
+            _, listing = session.rpc('tools/call', dict(name='list_kernels'))
+            assert listing['_meta']['current_kernel'] == expected
         assert s2.call('use_kernel', kernel=kid_a[:12]).startswith(f'current kernel {kid_a}')
         line = next(l for l in s1.call('list_kernels').splitlines() if l.startswith(kid_a))
         assert 'idle' in line and 'connections=2' in line
