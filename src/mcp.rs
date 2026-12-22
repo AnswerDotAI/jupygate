@@ -380,13 +380,15 @@ impl Mcp {
     /// Run `code` directly on the session's current kernel ID.
     async fn execute<B: McpBackend>(&self, backend: &B, sid: &str, args: &Map<String, Value>, cancel: &mut watch::Receiver<bool>) -> Result<Value, String> {
         let code = arg(args, "code")?.ok_or("missing required argument code")?;
-        let kid = self.current(sid).await.ok_or(NO_CURRENT)?;
-        match backend.kernel_state(&kid).await {
-            Some((_, state)) if !live_state(&state) => return Err(format!("kernel {kid} is {state}")),
-            None => { self.clear_kernel(&kid).await; return Err(NO_CURRENT.into()); } Some(_) => {}
+        if let Some(kid) = self.current(sid).await {
+            match backend.kernel_state(&kid).await {
+                Some((_, state)) if !live_state(&state) => return Err(format!("kernel {kid} is {state}")),
+                Some(_) => return Ok(tool_result(render_output(&backend.execute(&kid, code, cancel).await?), false)), None => self.clear_kernel(&kid).await
+            }
         }
-        let output = backend.execute(&kid, code, cancel).await?;
-        Ok(tool_result(render_output(&output), false))
+        let mut missing = error_result(NO_CURRENT);
+        missing["_meta"] = json!({"no_current_kernel": true});
+        Ok(missing)
     }
 
     async fn call_tool<B: McpBackend>(
