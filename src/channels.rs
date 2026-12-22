@@ -118,24 +118,12 @@ async fn wait_ready(ch: &KernelChannels, shell: &mut ChannelRx, iopub: &mut Chan
         ch.send(&msg).await?;
         Ok::<_, String>(msg.msg_id().to_string())
     };
-    let mut probes = vec![];
-    let first = loop { probes.push(probe().await?); if let Some(msg) = iopub.recv_for(Duration::from_millis(500)).await? { break msg; } };
-    if first.msg_type() == "iopub_welcome" {
-        // Replies are FIFO: a final probe's reply and idle mark the end of all preceding probes on both channels.
-        let id = probe().await?;
-        let reply = loop { let msg = shell.recv().await?; if msg.parent_id() == Some(&id) { break msg; } };
-        loop {
-            let msg = iopub.recv().await?;
-            if msg.parent_id() == Some(&id) && msg.msg_type() == "status" && msg.content["execution_state"] == "idle" { break; }
-        }
-        return Ok(reply.message.content);
+    loop { probe().await?; if iopub.recv_for(Duration::from_millis(500)).await?.is_some() { break; } }
+    // IOPub is live. Match the next probe on both channels without waiting for other publishers to stop.
+    let id = probe().await?;
+    let reply = loop { let msg = shell.recv().await?; if msg.parent_id() == Some(&id) { break msg; } };
+    loop {
+        let msg = iopub.recv().await?;
+        if msg.parent_id() == Some(&id) && msg.msg_type() == "status" && msg.content["execution_state"] == "idle" { return Ok(reply.message.content); }
     }
-    let reply = loop { let msg = shell.recv().await?; if msg.msg_type() == "kernel_info_reply" { break msg; } };
-    let mut outstanding = probes.len() - 1;
-    while outstanding > 0 {
-        let Some(msg) = shell.recv_for(Duration::from_secs(1)).await? else { break; };
-        if msg.parent_id().is_some_and(|id| probes.iter().any(|p| p == id)) { outstanding -= 1; }
-    }
-    while iopub.recv_for(Duration::from_millis(200)).await?.is_some() {}
-    Ok(reply.message.content)
 }
