@@ -47,10 +47,12 @@ impl ChannelRx {
 
 // The kernel binds each endpoint as it boots. Retry transient connects, including a TCP handshake that stalls.
 async fn connect_retry<T, F: Future<Output = zmtpmini::Result<T>>>(deadline: Instant, open: impl Fn() -> F) -> Result<T, String> {
+    let mut delay = Duration::from_millis(5);
     loop {
         let result = time::timeout(Duration::from_secs(5), open()).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
         if result.is_ok() || Instant::now() >= deadline { return result; }
-        time::sleep(Duration::from_millis(100)).await;
+        time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(100));
     }
 }
 
