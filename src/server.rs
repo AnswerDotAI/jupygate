@@ -20,6 +20,7 @@ use crate::mcp::Mcp;
 use crate::service::{self, ServiceMeta};
 
 /// Common command-line options shared by `jupygate` and downstream gateways.
+#[derive(Default)]
 pub struct ServerOpts {
     pub host: Option<String>, pub port: Option<u16>, pub port_file: Option<PathBuf>, pub unix_socket: Option<PathBuf>, pub token: Option<String>,
     pub token_file: Option<String>, pub trust_loopback: bool, pub tls: bool, pub root: PathBuf, pub cull_idle: f64, pub exit_with_parent: bool,
@@ -35,8 +36,7 @@ impl ServerOpts {
         args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&str, &mut dyn Iterator<Item = String>) -> Result<bool, String>
     ) -> Result<Self, String> {
         let root = env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-        let mut o = Self { host: None, port: None, port_file: None, unix_socket: None, token: None, token_file: None, trust_loopback: false, tls: false, root,
-            cull_idle: 0.0, exit_with_parent: false, bootstrap: BootstrapOpts::default() };
+        let mut o = Self { root, ..Default::default() };
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
             if extra(&a, &mut args)? || o.bootstrap.parse_flag(&a, &mut args, usage)? { continue; }

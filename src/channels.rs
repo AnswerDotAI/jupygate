@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
-use zmtpmini::{ClientReader, Dealer, DealerWriter, Sub};
+use zmtpmini::{ClientReader, Dealer, PeerWriter, Sub};
 
 use crate::session::{Msg, Session};
 
@@ -15,11 +15,11 @@ const MAX_FRAME: usize = 1 << 30;
 const CLOSED: &str = "kernel channels closed";
 
 pub struct KernelChannels {
-    session: Arc<Session>, outs: HashMap<&'static str, DealerWriter>, closed: CancellationToken, hb_addr: String, hb: Mutex<Option<Dealer>>
+    session: Arc<Session>, outs: HashMap<&'static str, PeerWriter>, closed: CancellationToken, hb_addr: String, hb: Mutex<Option<Dealer>>
 }
 
 /// A reserved kernel channel. Its next message is staged before the first write can suspend.
-pub struct ChannelTx<'a> { channels: &'a KernelChannels, writer: zmtpmini::DealerSend<'a> }
+pub struct ChannelTx<'a> { channels: &'a KernelChannels, writer: zmtpmini::PeerSend<'a> }
 
 impl ChannelTx<'_> {
     pub async fn send(mut self, msg: &kernmini::Message) -> Result<(), String> {

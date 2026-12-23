@@ -141,37 +141,6 @@ impl KernelLifecycle {
         }
     }
 
-    /// Serialize MCP calls, cancelling a waiting submit without interrupting another client's execution.
-    pub async fn mcp_execute<F: Future<Output = Result<(), String>>>(
-        &self, code: &str, cancel: &mut tokio::sync::watch::Receiver<bool>, send: impl FnOnce(String, Msg) -> F,
-        interrupt: impl Future<Output = Option<Result<(), String>>>) -> Result<Vec<Msg>, String> {
-        let _exec = tokio::select! {
-            biased;
-            _ = cancel.wait_for(|v| *v) => return Err("request cancelled".into()),
-            guard = self.mcp_exec.lock() => guard,
-        };
-        let mut msg = self.core.execute_request(code, true, false);
-        let mid = msg.msg_id().to_string();
-        let execute = async {
-            loop {
-                self.core.check_admission().map_err(|e| e.to_string())?;
-                let idle = self.core.notified_idle();
-                if !self.core.is_running() { break; }
-                idle.await;
-            }
-            let mut running = self.core.begin_collector(&mut msg);
-            send(running.session_id().into(), msg).await?;
-            running.collect(|m| matches!(m.msg_type(), "stream" | "display_data" | "execute_result" | "error")).await.map_err(|e| e.to_string())
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.wait_for(|v| *v) => (),
-            output = execute => return output,
-        }
-        if self.core.is_active_running(&mid) && let Some(Err(e)) = interrupt.await { eprintln!("MCP interrupt failed for kernel {}: {e}", self.core.kid); }
-        Err("request cancelled".into())
-    }
-
     pub async fn pid(&self) -> u32 { self.proc_.lock().await.as_ref().map_or(0, KernelProc::pid) }
     pub async fn last_heartbeat(&self) -> Option<f64> { *self.last_beat.lock().await }
 
@@ -256,6 +225,12 @@ pub trait KernelEntry: Send + Sync + Sized + 'static {
     fn init(self: &Arc<Self>, _ch: Arc<KernelChannels>) -> impl Future<Output = Result<(), String>> + Send { async { Ok(()) } }
     fn on_stop_channels(&self) {}
     fn on_close(self: &Arc<Self>) -> impl Future<Output = ()> + Send { async {} }
+    fn handle_message(&self, session_id: &str, msg: Msg) -> impl Future<Output = Result<(), String>> + Send { self.core().handle_message(session_id, msg) }
+    /// For a kernel that can't cancel running code: whether interrupting it now needs the restart
+    fn interrupt_requires_restart(&self) -> bool { true }
+    fn on_interrupt(&self) {}
+    /// Runs before a restart stops the old process. The function it returns runs once the new process is ready.
+    fn on_restart(self: &Arc<Self>) -> impl Future<Output = impl FnOnce() + Send> + Send { async { || {} } }
 }
 
 /// A live kernel process plus its `KernelLifecycle` and host-specific entry.
@@ -264,6 +239,9 @@ pub struct ManagedKernel<E> { pub lifecycle: Arc<KernelLifecycle>, pub entry: Ar
 impl<E> ManagedKernel<E> {
     pub fn kid(&self) -> &str { &self.lifecycle.core.kid }
     pub fn core(&self) -> &Arc<MuxCore> { &self.lifecycle.core }
+
+    /// Whether the kernel can't cancel running code, so that interrupting it means restarting it
+    fn restarts_on_interrupt(&self) -> bool { self.core().supports("interrupt requires restart") }
 }
 
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
@@ -314,13 +292,10 @@ async fn connect_and_init<E: KernelEntry>(conn: &ConnectionInfo, username: &str,
 /// Spawn one kernel generation, connect/init channels under `START_TIMEOUT`, and reap synchronously on error or cancellation.
 async fn bring_up<E: KernelEntry>(
     root: &Path, kid: &str, username: &str, launch: &Launch, entry: &Arc<E>, cancel: &CancellationToken
-) -> Result<(KernelProc, Arc<KernelChannels>, Option<String>), BringUpError> {
+) -> Result<(KernelProc, Arc<KernelChannels>), BringUpError> {
     let (entry_c, launch_c, root, kid_c) = (entry.clone(), launch.clone(), root.to_path_buf(), kid.to_string());
-    let spawn_res = task::spawn_blocking(move || {
-        let ctx = entry_c.spawn_context()?;
-        Ok::<_, std::io::Error>((launch_c.spawn_with(&root, &kid_c, &ctx)?, ctx.path))
-    }).await.expect("spawn task panicked");
-    let (proc_, spawned_path) = spawn_res.map_err(|e| BringUpError::Respawn(e.to_string()))?;
+    let spawn = task::spawn_blocking(move || launch_c.spawn_with(&root, &kid_c, &entry_c.spawn_context()?));
+    let proc_ = spawn.await.expect("spawn task panicked").map_err(|e| BringUpError::Respawn(e.to_string()))?;
     if cancel.is_cancelled() { proc_.stop().await; return Err(BringUpError::Cancelled); }
     let ready = tokio::select! {
         res = connect_and_init(proc_.info(), username, entry) => res.map_err(BringUpError::Ready),
@@ -330,7 +305,7 @@ async fn bring_up<E: KernelEntry>(
         }
     };
     match ready {
-        Ok(ch) => Ok((proc_, ch, spawned_path)),
+        Ok(ch) => Ok((proc_, ch)),
         Err(e) => {
             stop_entry_channels(entry).await;
             proc_.stop().await;
@@ -386,7 +361,7 @@ impl<E: KernelEntry> KernelPool<E> {
     pub async fn create(&self, id: String, launch: Launch, entry: Arc<E>) -> Result<Arc<ManagedKernel<E>>, String> {
         if self.shutdown.is_cancelled() { close_entry(&entry).await; return Err("gateway shutting down".into()); }
         let mut guard = AbortCreateGuard { teardowns: self.teardowns.clone(), entry: Some(entry.clone()) };
-        let (proc_, ch, _) = match bring_up(&self.root, &id, self.username, &launch, &entry, &self.shutdown).await {
+        let (proc_, ch) = match bring_up(&self.root, &id, self.username, &launch, &entry, &self.shutdown).await {
             Ok(ok) => ok,
             Err(e) => {
                 guard.disarm();
@@ -447,21 +422,18 @@ impl<E: KernelEntry> KernelPool<E> {
         }
     }
 
-    async fn run_restart<S, FBefore, FutBefore, FAfter, FutAfter>(
-        &self, gk: Arc<ManagedKernel<E>>, kid: &str, before_respawn: FBefore, after_ready: FAfter) -> Option<Result<Arc<ManagedKernel<E>>, RestartError>> where
-        FBefore: FnOnce(&Arc<ManagedKernel<E>>) -> FutBefore, FutBefore: Future<Output = S>,
-        FAfter: FnOnce(&Arc<ManagedKernel<E>>, Option<String>, S) -> FutAfter, FutAfter: Future<Output = ()> {
+    async fn run_restart(&self, gk: Arc<ManagedKernel<E>>, kid: &str) -> Option<Result<Arc<ManagedKernel<E>>, RestartError>> {
         let _restarting = gk.lifecycle.restart_lock.lock().await;
         if gk.lifecycle.is_deleted() || self.get(kid).await.is_none() { return None; }
         gk.core().transition(ChannelState::Initializing(None));
         gk.lifecycle.set_phase(LifecyclePhase::Restarting).await;
         gk.core().synthesize_status("restarting");
         stop_entry_channels(&gk.entry).await;
-        let state = before_respawn(&gk).await;
+        let ready = gk.entry.on_restart().await;
         gk.lifecycle.abort_watcher().await;
         gk.lifecycle.terminate_proc().await;
         if gk.lifecycle.is_deleted() { return None; }
-        let (proc_, ch, spawned_path) = match bring_up(&self.root, kid, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted).await {
+        let (proc_, ch) = match bring_up(&self.root, kid, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted).await {
             Ok(ok) => ok,
             Err(BringUpError::Cancelled) => return None,
             Err(BringUpError::Respawn(e)) => {
@@ -494,27 +466,75 @@ impl<E: KernelEntry> KernelPool<E> {
         }
         gk.core().synthesize_status("starting");
         gk.lifecycle.start_watcher().await;
-        after_ready(&gk, spawned_path, state).await;
+        ready();
         Some(Ok(gk.clone()))
     }
 
     /// Terminate and respawn on the pool's teardown tracker so caller disconnect cannot abandon the transition.
-    pub async fn restart_with<S, FBefore, FutBefore, FAfter, FutAfter>(
-        self: &Arc<Self>, kid: &str, before_respawn: FBefore, after_ready: FAfter) -> Option<Result<Arc<ManagedKernel<E>>, RestartError>> where
-        S: Send + 'static, FBefore: FnOnce(&Arc<ManagedKernel<E>>) -> FutBefore + Send + 'static, FutBefore: Future<Output = S> + Send,
-        FAfter: FnOnce(&Arc<ManagedKernel<E>>, Option<String>, S) -> FutAfter + Send + 'static, FutAfter: Future<Output = ()> + Send {
+    pub async fn restart(self: &Arc<Self>, kid: &str) -> Option<Result<Arc<ManagedKernel<E>>, RestartError>> {
         let gk = self.get(kid).await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (this, kid) = (self.clone(), kid.to_string());
         self.teardowns.spawn(async move {
-            let res = this.run_restart(gk, &kid, before_respawn, after_ready).await;
+            let res = this.run_restart(gk, &kid).await;
             let _ = tx.send(res);
         });
         rx.await.ok().flatten()
     }
 
-    pub async fn restart(self: &Arc<Self>, kid: &str) -> Option<Result<Arc<ManagedKernel<E>>, RestartError>> {
-        self.restart_with(kid, |_| async {}, |_, _, ()| async {}).await
+    /// Interrupt `kid`, by restarting it when it can't cancel its running code.
+    pub async fn interrupt(self: &Arc<Self>, kid: &str) -> Option<Result<(), String>> {
+        let gk = self.get(kid).await?;
+        if gk.restarts_on_interrupt() && gk.entry.interrupt_requires_restart() {
+            return self.restart(kid).await.map(|r| r.map(|_| ()).map_err(RestartError::into_message));
+        }
+        gk.entry.on_interrupt();
+        Some(gk.lifecycle.interrupt().await)
+    }
+
+    /// Deliver a WebSocket client's message, answering an interrupt here when the kernel can't.
+    pub async fn handle_msg(self: &Arc<Self>, kid: &str, session_id: &str, msg: Msg) -> Result<(), String> {
+        let gk = self.get(kid).await.ok_or("no such kernel")?;
+        if msg.channel == "control" && msg.msg_type() == "interrupt_request" {
+            if gk.restarts_on_interrupt() {
+                let result = self.interrupt(kid).await.ok_or("no such kernel")?;
+                gk.core().interrupt_reply(session_id, &msg, &result);
+                return result;
+            }
+            gk.entry.on_interrupt();
+        }
+        gk.entry.handle_message(session_id, msg).await
+    }
+
+    /// Serialize MCP calls, cancelling a waiting submit without interrupting another client's execution.
+    pub async fn mcp_execute(self: &Arc<Self>, kid: &str, code: &str, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<Vec<Msg>, String> {
+        let gk = self.get(kid).await.ok_or("kernel disappeared")?;
+        let core = gk.core();
+        let _exec = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|v| *v) => return Err("request cancelled".into()),
+            guard = gk.lifecycle.mcp_exec.lock() => guard,
+        };
+        let mut msg = core.execute_request(code, true, false);
+        let mid = msg.msg_id().to_string();
+        let execute = async {
+            loop {
+                core.check_admission().map_err(|e| e.to_string())?;
+                let idle = core.notified_idle();
+                if !core.is_running() { break; }
+                idle.await;
+            }
+            let mut running = core.begin_collector(&mut msg);
+            gk.entry.handle_message(running.session_id(), msg).await?;
+            running.collect(|m| matches!(m.msg_type(), "stream" | "display_data" | "execute_result" | "error")).await.map_err(|e| e.to_string())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|v| *v) => (),
+            output = execute => return output,
+        }
+        if core.is_active_running(&mid) && let Some(Err(e)) = self.interrupt(kid).await { eprintln!("MCP interrupt failed for kernel {kid}: {e}"); }
+        Err("request cancelled".into())
     }
 
     pub async fn shutdown(&self) {
@@ -547,7 +567,7 @@ pub type GatewayKernel = ManagedKernel<KernelMux>;
 impl GatewayKernel { pub async fn model(&self) -> KernelModel { self.lifecycle.model(self.entry.path()).await } }
 
 /// All live standalone kernels, keyed solely by kernel ID. Path-based reuse belongs in `/api/sessions`.
-pub struct Kernels { pool: Arc<KernelPool<KernelMux>> }
+pub struct Kernels { pub pool: Arc<KernelPool<KernelMux>> }
 
 impl Kernels {
     pub fn new(root: PathBuf) -> Self { Self { pool: Arc::new(KernelPool::new(root, "jupygate")) } }
@@ -575,21 +595,6 @@ impl Kernels {
     pub async fn idle(&self, secs: f64) -> Vec<String> { self.pool.idle(secs, |_, _| false).await }
 
     pub async fn delete(&self, kid: &str) -> bool { self.pool.delete(kid).await.is_some() }
-
-    pub async fn interrupt(self: &Arc<Self>, kid: &str) -> Option<Result<(), String>> {
-        let gk = self.get(kid).await?;
-        if gk.core().supports("interrupt requires restart") { return self.restart(kid).await.map(|r| r.map(|_| ()).map_err(RestartError::into_message)); }
-        Some(gk.lifecycle.interrupt().await)
-    }
-
-    pub async fn handle_msg(self: &Arc<Self>, kid: &str, session_id: &str, msg: Msg) -> Result<(), String> {
-        let gk = self.get(kid).await.ok_or("no such kernel")?;
-        if msg.channel == "control" && msg.msg_type() == "interrupt_request" && gk.core().supports("interrupt requires restart") {
-            let result = self.interrupt(kid).await.ok_or("no such kernel")?;
-            gk.core().interrupt_reply(session_id, &msg, &result);
-            result
-        } else { gk.core().handle_message(session_id, msg).await }
-    }
 
     pub async fn restart(self: &Arc<Self>, kid: &str) -> Option<Result<KernelModel, RestartError>> {
         match self.pool.restart(kid).await? { Ok(gk) => Some(Ok(gk.model().await)), Err(e) => Some(Err(e)) }

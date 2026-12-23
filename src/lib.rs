@@ -99,9 +99,7 @@ impl McpBackend for AppState {
     async fn create_kernel(&self, req: McpCreate) -> Result<McpKernel, String> { Ok(self.kernels.create(req.into_launch_input(), None).await?.into()) }
 
     async fn execute(&self, kid: &str, code: &str, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<Vec<session::Msg>, String> {
-        let gk = self.kernels.get(kid).await.ok_or("kernel disappeared")?;
-        let core = gk.core();
-        gk.lifecycle.mcp_execute(code, cancel, |sid, msg| async move { core.handle_message(&sid, msg).await }, self.kernels.interrupt(kid)).await
+        self.kernels.pool.mcp_execute(kid, code, cancel).await
     }
 
     async fn delete_kernel(&self, kid: &str) -> bool { self.delete_kernel(kid).await }
@@ -110,7 +108,7 @@ impl McpBackend for AppState {
         Some(self.restart_kernel(kid).await?.map(Into::into).map_err(gateway::RestartError::into_message))
     }
 
-    async fn interrupt_kernel(&self, kid: &str) -> Option<Result<(), String>> { self.kernels.interrupt(kid).await }
+    async fn interrupt_kernel(&self, kid: &str) -> Option<Result<(), String>> { self.kernels.pool.interrupt(kid).await }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -149,7 +147,7 @@ async fn delete_kernel(State(app): State<AppState>, Path(kid): Path<String>) -> 
 }
 
 async fn interrupt(State(app): State<AppState>, Path(kid): Path<String>) -> Response {
-    match app.kernels.interrupt(&kid).await {
+    match app.kernels.pool.interrupt(&kid).await {
         Some(Ok(())) => StatusCode::NO_CONTENT.into_response(), Some(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
         None => err(StatusCode::NOT_FOUND, "no such kernel")
     }
@@ -175,8 +173,8 @@ async fn channels_ws(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State
 async fn kernel_client(socket: WebSocket, kernels: Arc<Kernels>, gk: Arc<GatewayKernel>, sid: Option<String>) {
     let kid = gk.kid().to_string();
     mux_core::serve_ws(socket, gk.core().clone(), sid, move |session_id, msg| {
-        let (kernels, kid) = (kernels.clone(), kid.clone());
-        async move { kernels.handle_msg(&kid, &session_id, msg).await }
+        let (pool, kid) = (kernels.pool.clone(), kid.clone());
+        async move { pool.handle_msg(&kid, &session_id, msg).await }
     }).await;
 }
 

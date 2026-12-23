@@ -172,6 +172,13 @@ def test_mcp_kernel_lifecycle_story(gateway, tmp_path):
             assert 'boom' in s_bad.call('create', error=True, kernel='py')
             assert _kernels(gateway) == before, 'a failed startup left its kernel behind'
 
+        # Startup that fails on a restart leaves the kernel running, and the error doesn't say otherwise.
+        with closing(_Mcp(gateway, startup=f"from pathlib import Path\nmark = Path({str(tmp_path/'mark')!r})\nmark.touch(exist_ok=False)")) as s_once:
+            s_once.call('create', kernel='py')
+            error = s_once.call('restart', error=True)
+            assert error.startswith('startup failed') and 'stopped' not in error
+            assert s_once.exec('mark.exists()') == 'True'
+
         with closing(_Mcp(gateway, startup=startup, quiet=True)) as s4:
             out = s4.call('create', kernel='py')
             assert out.startswith('created kernel ') and 'booted' not in out
