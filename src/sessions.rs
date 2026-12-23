@@ -26,28 +26,26 @@ pub struct Sessions { by_id: RwLock<HashMap<String, SessionRecord>>, starting: S
 impl Sessions {
     pub fn new() -> Self { Self::default() }
 
-    async fn resolve(&self, app: &AppState, rec: &SessionRecord) -> Option<SessionModel> {
-        let kernel = app.kernel_model(&rec.kernel_id).await?;
-        Some(SessionModel { id: rec.id.clone(), path: rec.path.clone(), name: rec.name.clone(), type_: rec.type_.clone(), kernel })
+    async fn resolve(&self, app: &AppState, rec: SessionRecord) -> Option<SessionModel> {
+        let Some(kernel) = app.kernel_model(&rec.kernel_id).await else { self.remove_by_kernel(&rec.kernel_id).await; return None; };
+        Some(SessionModel { id: rec.id, path: rec.path, name: rec.name, type_: rec.type_, kernel })
     }
 
     pub async fn list(&self, app: &AppState) -> Vec<SessionModel> {
         let recs: Vec<_> = self.by_id.read().await.values().cloned().collect();
         let mut out = Vec::with_capacity(recs.len());
-        let mut stale = Vec::new();
-        for rec in recs { match self.resolve(app, &rec).await { Some(m) => out.push(m), None => stale.push(rec.id) } }
-        if !stale.is_empty() { let mut map = self.by_id.write().await; for id in stale { map.remove(&id); } }
+        for rec in recs { if let Some(m) = self.resolve(app, rec).await { out.push(m); } }
         out
     }
 
     pub async fn get(&self, app: &AppState, sid: &str) -> Option<SessionModel> {
         let rec = self.by_id.read().await.get(sid).cloned()?;
-        match self.resolve(app, &rec).await { Some(m) => Some(m), None => { self.by_id.write().await.remove(sid); None } }
+        self.resolve(app, rec).await
     }
 
     pub async fn by_path(&self, app: &AppState, path: &str) -> Option<SessionModel> {
         let rec = self.by_id.read().await.values().find(|r| r.path == path).cloned()?;
-        match self.resolve(app, &rec).await { Some(m) => Some(m), None => { self.by_id.write().await.remove(&rec.id); None } }
+        self.resolve(app, rec).await
     }
 
     pub async fn remove_by_kernel(&self, kid: &str) { self.by_id.write().await.retain(|_, r| r.kernel_id != kid); }
@@ -109,58 +107,42 @@ async fn get_session(State(app): State<AppState>, Path(sid): Path<String>) -> Re
 }
 
 async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Body(b): Body<PatchSessionBody>) -> Response {
-    let Some(before) = app.sessions.by_id.read().await.get(&sid).cloned() else { return err(StatusCode::NOT_FOUND, "no such session"); };
-    let mut new_path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| p.trim_matches('/').to_string());
-    if new_path.is_none() { new_path = Some(before.path.clone()); }
-    let target_path = new_path.unwrap();
-    if let Err(e) = crate::paths::resolve(&app.root, &target_path) { return err(StatusCode::BAD_REQUEST, &e); }
-    let new_name = b.name.unwrap_or_else(|| before.name.clone());
-    let new_type = b.type_.unwrap_or_else(|| before.type_.clone());
-
-    let mut old_kernel_to_stop = None;
-    let mut spawned_new = false;
-    let new_kernel_id = if let Some(kref) = b.kernel {
-        if let Some(kid) = kref.id.as_deref().filter(|s| !s.is_empty()) {
-            if app.kernels.get(kid).await.is_none() { return err(StatusCode::BAD_REQUEST, &format!("No such kernel: {kid}")); }
-            if kid != before.kernel_id { old_kernel_to_stop = Some(before.kernel_id.clone()); }
-            kid.to_string()
-        } else if let Some(kname) = kref.name.filter(|s| !s.is_empty()) {
-            match start_kernel_for(&app, Some(kname), &target_path).await {
-                Ok(m) => {
-                    old_kernel_to_stop = Some(before.kernel_id.clone());
-                    spawned_new = true;
-                    m.id
-                }
-                Err((code, msg)) => return err(code, &msg),
-            }
-        } else { before.kernel_id.clone() }
-    } else { before.kernel_id.clone() };
-
-    let stop_old = {
-        let mut map = app.sessions.by_id.write().await;
-        if map.iter().any(|(id, r)| id != &sid && r.path == target_path) {
-            drop(map);
-            if spawned_new { app.delete_kernel(&new_kernel_id).await; }
-            return err(StatusCode::CONFLICT, &format!("session already exists for {target_path:?}"));
+    let Some(current_path) = app.sessions.by_id.read().await.get(&sid).map(|r| r.path.clone()) else { return err(StatusCode::NOT_FOUND, "no such session"); };
+    let path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| p.trim_matches('/').to_string());
+    if let Some(p) = &path && let Err(e) = crate::paths::resolve(&app.root, p) { return err(StatusCode::BAD_REQUEST, &e); }
+    let kernel = b.kernel.unwrap_or_default();
+    let existing = kernel.id.filter(|s| !s.is_empty());
+    let started = if let Some(id) = &existing {
+        if app.kernels.get(id).await.is_none() { return err(StatusCode::BAD_REQUEST, &format!("No such kernel: {id}")); }
+        None
+    } else if let Some(name) = kernel.name.filter(|s| !s.is_empty()) {
+        match start_kernel_for(&app, Some(name), path.as_deref().unwrap_or(&current_path)).await {
+            Ok(m) => Some(m.id), Err((code, msg)) => return err(code, &msg)
         }
-        let Some(rec) = map.get_mut(&sid) else {
-            drop(map);
-            if spawned_new { app.delete_kernel(&new_kernel_id).await; }
-            return err(StatusCode::NOT_FOUND, "no such session");
-        };
-        rec.path = target_path;
-        rec.name = new_name;
-        rec.type_ = new_type;
-        rec.kernel_id = new_kernel_id;
-        old_kernel_to_stop.filter(|old_kid| !map.values().any(|r| r.kernel_id == *old_kid))
+    } else { None };
+
+    // The session may have been renamed, switched or deleted during startup.
+    let displaced = {
+        let mut map = app.sessions.by_id.write().await;
+        if let Some(p) = &path && map.iter().any(|(id, r)| id != &sid && r.path == *p) {
+            Err(err(StatusCode::CONFLICT, &format!("session already exists for {p:?}")))
+        } else if let Some(rec) = map.get_mut(&sid) {
+            if let Some(p) = path { rec.path = p; }
+            if let Some(name) = b.name { rec.name = name; }
+            if let Some(typ) = b.type_ { rec.type_ = typ; }
+            let old = existing.or_else(|| started.clone()).map(|id| std::mem::replace(&mut rec.kernel_id, id));
+            Ok(old.filter(|kid| !map.values().any(|r| r.kernel_id == *kid)))
+        } else { Err(err(StatusCode::NOT_FOUND, "no such session")) }
     };
-
-    if let Some(old_kid) = stop_old {
-        app.kernels.delete(&old_kid).await;
-        app.mcp.clear_kernel(&old_kid).await;
+    match displaced {
+        Err(response) => { if let Some(kid) = started { app.delete_kernel(&kid).await; } return response; }
+        Ok(Some(kid)) => {
+            app.kernels.delete(&kid).await;
+            app.mcp.clear_kernel(&kid).await;
+        }
+        Ok(None) => (),
     }
-
-    match app.sessions.get(&app, &sid).await { Some(m) => Json(m).into_response(), None => err(StatusCode::NOT_FOUND, "no such session") }
+    get_session(State(app), Path(sid)).await
 }
 
 async fn delete_session(State(app): State<AppState>, Path(sid): Path<String>) -> Response {

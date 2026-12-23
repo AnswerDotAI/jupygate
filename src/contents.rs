@@ -118,8 +118,9 @@ pub struct ContentsModel {
 }
 
 /// Cheap stat-only Jupyter contents model (`content` and `format` are `None`).
-pub fn stat_model(root: &Path, abs: &Path) -> Option<ContentsModel> {
-    let md = fs::metadata(abs).ok()?;
+pub fn stat_model(root: &Path, abs: &Path) -> Option<ContentsModel> { metadata_model(root, abs, fs::metadata(abs).ok()?) }
+
+fn metadata_model(root: &Path, abs: &Path, md: fs::Metadata) -> Option<ContentsModel> {
     let rel = abs.strip_prefix(root).ok()?.to_string_lossy().into_owned();
     let name = if rel.is_empty() { String::new() } else { abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
     let typ = if md.is_dir() { "directory" } else if name.ends_with(".ipynb") { "notebook" } else { "file" };
@@ -156,34 +157,28 @@ pub fn get_model(root: &Path, rel: &str, content: bool, req_type: Option<&str>, 
         }
     }
     if !content { return Ok(m); }
-    match m.type_.as_str() {
+    let read = || fs::read(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    let (payload, format) = match m.type_.as_str() {
         "directory" => {
             let mut entries: Vec<ContentsModel> = fs::read_dir(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.flatten()
                 .filter_map(|e| stat_model(root, &e.path())).collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
-            m.content = Some(serde_json::to_value(entries).expect("models serialize"));
-            m.format = Some("json".into());
-            m.mimetype = None;
+            (serde_json::to_value(entries).expect("models serialize"), "json")
         }
-        "notebook" => {
-            let bytes = fs::read(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let nb: Value = serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, format!("unreadable notebook: {e}")))?;
-            m.content = Some(nb);
-            m.format = Some("json".into());
-            m.mimetype = None;
-        }
+        "notebook" => (serde_json::from_slice(&read()?).map_err(|e| (StatusCode::BAD_REQUEST, format!("unreadable notebook: {e}")))?, "json"),
         _ => {
-            let bytes = fs::read(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let bytes = read()?;
             let (body, fmt) = match req_format {
                 Some("base64") => (b64().encode(bytes), "base64"),
                 Some("text") => (String::from_utf8(bytes).map_err(|_| (StatusCode::BAD_REQUEST, "file is not UTF-8".into()))?, "text"),
                 None => encode_bytes(bytes), Some(other) => return Err((StatusCode::BAD_REQUEST, format!("invalid format {other:?}")))
             };
             m.mimetype = Some(guess_mimetype(&abs, Some(fmt)));
-            m.content = Some(Value::String(body));
-            m.format = Some(fmt.into());
+            (Value::String(body), fmt)
         }
-    }
+    };
+    m.content = Some(payload);
+    m.format = Some(format.into());
     Ok(m)
 }
 
@@ -211,40 +206,32 @@ pub fn save_model(root: &Path, rel: &str, body: PutBody) -> Result<(ContentsMode
         Some("") | None => { if rel.ends_with(".ipynb") { "notebook" } else { "file" } } Some(t @ ("directory" | "file" | "notebook")) => t,
         Some(other) => return Err((StatusCode::BAD_REQUEST, format!("invalid type {other:?}")))
     };
-    match typ {
-        "directory" => {
-            if abs.is_file() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing file"))); }
-            fs::create_dir_all(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let model = if typ == "directory" {
+        if abs.is_file() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing file"))); }
+        fs::create_dir_all(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        stat_model(root, &abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "saved directory disappeared".into()))?
+    } else {
+        if abs.is_dir() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing directory"))); }
+        write_content(root, &abs, typ, body.content, body.format.as_deref())?
+    };
+    Ok((model, !existed))
+}
+
+fn write_content(root: &Path, abs: &Path, typ: &str, content: Option<Value>, format: Option<&str>) -> Result<ContentsModel, (StatusCode, String)> {
+    let bytes = match content {
+        Some(Value::String(s)) => decode_bytes(&s, format).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        other if typ == "notebook" => {
+            let nb = other.unwrap_or_else(empty_notebook);
+            if !nb.is_object() { return Err((StatusCode::BAD_REQUEST, "notebook content must be a JSON object or string".into())); }
+            let mut bytes = serde_json::to_vec_pretty(&nb).expect("notebook JSON serializes");
+            bytes.push(b'\n');
+            bytes
         }
-        "notebook" => {
-            if abs.is_dir() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing directory"))); }
-            let bytes = match body.content {
-                Some(Value::String(s)) => decode_bytes(&s, body.format.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-                Some(v @ Value::Object(_)) => {
-                    let mut s = serde_json::to_string_pretty(&v).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                    s.push('\n');
-                    s.into_bytes()
-                }
-                None => {
-                    let mut s = serde_json::to_string_pretty(&empty_notebook()).expect("empty notebook serializes");
-                    s.push('\n');
-                    s.into_bytes()
-                }
-                Some(_) => return Err((StatusCode::BAD_REQUEST, "notebook content must be a JSON object or string".into())),
-            };
-            atomic_write(&abs, &bytes).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        }
-        _ => {
-            if abs.is_dir() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing directory"))); }
-            let bytes = match body.content {
-                Some(Value::String(s)) => decode_bytes(&s, body.format.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?, None => Vec::new(),
-                Some(_) => return Err((StatusCode::BAD_REQUEST, "file content must be a string".into()))
-            };
-            atomic_write(&abs, &bytes).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        }
-    }
-    let m = stat_model(root, &abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "saved file disappeared".into()))?;
-    Ok((m, !existed))
+        None => Vec::new(),
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "file content must be a string".into())),
+    };
+    let md = atomic_write(abs, &bytes).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    metadata_model(root, abs, md).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "saved path outside root".into()))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -312,28 +299,13 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Result<Content
         Some(other) => return Err((StatusCode::BAD_REQUEST, format!("Unexpected model type: {other:?}")))
     };
     let target = match typ {
-        "directory" => {
-            let p = next_untitled_path(&dir_abs, "Untitled Folder", "", " ");
-            check_dest(root, &p)?;
-            fs::create_dir(&p).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            p
-        }
-        "notebook" => {
-            let p = next_untitled_path(&dir_abs, "Untitled", ".ipynb", "");
-            check_dest(root, &p)?;
-            let mut s = serde_json::to_string_pretty(&empty_notebook()).expect("empty notebook serializes");
-            s.push('\n');
-            atomic_write(&p, s.as_bytes()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            p
-        }
-        _ => {
-            let p = next_untitled_path(&dir_abs, "untitled", &ext, "");
-            check_dest(root, &p)?;
-            atomic_write(&p, b"").map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            p
-        }
+        "directory" => next_untitled_path(&dir_abs, "Untitled Folder", "", " "), "notebook" => next_untitled_path(&dir_abs, "Untitled", ".ipynb", ""),
+        _ => next_untitled_path(&dir_abs, "untitled", &ext, "")
     };
-    stat_model(root, &target).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "created file disappeared".into()))
+    check_dest(root, &target)?;
+    if typ != "directory" { return write_content(root, &target, typ, None, None); }
+    fs::create_dir(&target).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    stat_model(root, &target).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "created directory disappeared".into()))
 }
 
 /// Rename a file or directory on disk under `root` without overwriting an existing destination.

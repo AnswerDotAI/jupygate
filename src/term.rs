@@ -6,12 +6,11 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use ptymini::PtyCore;
+use ptymini::{PtyCore, SpawnOptions};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
-use std::{env, fs};
 use tokio::sync::watch;
 
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
@@ -25,14 +24,11 @@ pub struct TermSession {
 }
 
 impl TermSession {
-    fn new(
-        name: &str, argv: &[String], cwd: Option<&str>, env: HashMap<String, String>, rows: u16, cols: u16, path: Option<String>
-    ) -> std::io::Result<Arc<TermSession>> {
-        let core = PtyCore::spawn(argv, cwd, Some(&env), rows, cols, 1_000_000)?;
+    fn new(name: &str, core: PtyCore, path: Option<String>) -> Arc<TermSession> {
         let (tx, _) = watch::channel(());
         let hook = tx.clone();
         core.set_callback(Arc::new(move || { let _ = hook.send(()); }));
-        Ok(Arc::new(TermSession { name: name.into(), core, path, changed: tx, attached: AtomicUsize::new(0) }))
+        Arc::new(TermSession { name: name.into(), core, path, changed: tx, attached: AtomicUsize::new(0) })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<()> { self.changed.subscribe() }
@@ -51,9 +47,6 @@ impl TermSession {
     }
 }
 
-struct RemoveDirOnDrop(Option<PathBuf>);
-impl Drop for RemoveDirOnDrop { fn drop(&mut self) { if let Some(dir) = self.0.take() { let _ = fs::remove_dir_all(dir); } } }
-
 /// Named-session registry: get-or-create by name or binding, list, terminate.
 pub struct Terminals { terms: Arc<Mutex<HashMap<String, Arc<TermSession>>>>, argv: Vec<String>, root: PathBuf, next: AtomicUsize }
 
@@ -66,27 +59,12 @@ impl Terminals {
         let name = body.name.unwrap_or_else(|| {
             loop { let n = self.next.fetch_add(1, Ordering::Relaxed).to_string(); if !terms.contains_key(&n) { break n; } }
         });
-        let mut argv = body.argv.unwrap_or_else(|| self.argv.clone());
-        let (mut env, mut appendenv) = (body.env, body.appendenv);
-        let mut rc_guard = RemoveDirOnDrop(None);
-        if let Some(rc) = &body.rc {
-            use std::io::Write;
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            let rcdir = env::temp_dir().join(format!("jupygate-rc-{}", uuid::Uuid::new_v4().simple()));
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(&rcdir)?;
-            rc_guard.0 = Some(rcdir.clone());
-            let rcfile = rcdir.join(".zshrc"); // one name serves bash (--rcfile {rcfile}) and zsh (ZDOTDIR={rcdir})
-            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&rcfile)?.write_all(rc.as_bytes())?;
-            let subst = |s: &str| s.replace("{rcfile}", &rcfile.to_string_lossy()).replace("{rcdir}", &rcdir.to_string_lossy());
-            argv = argv.iter().map(|a| subst(a)).collect();
-            for m in [&mut env, &mut appendenv].into_iter().flatten() { for v in m.values_mut() { *v = subst(v) } }
-        }
-        // `env` replaces the inherited environment; `appendenv` overlays the base.
-        let mut full_env: HashMap<String, String> = env.unwrap_or_else(|| env::vars().collect());
-        full_env.extend(appendenv.unwrap_or_default());
+        let argv = body.argv.as_deref().unwrap_or(&self.argv);
         let cwd = paths::process_cwd(&self.root, body.cwd.as_deref(), None)?;
-        let t = TermSession::new(&name, &argv, cwd.as_deref().and_then(|p| p.to_str()), full_env, body.rows.unwrap_or(24), body.cols.unwrap_or(80), path)?;
-        if let Some(rcdir) = rc_guard.0.take() { t.core.set_cleanup_dir(rcdir); }
+        let options =
+            SpawnOptions { cwd: cwd.as_deref().and_then(|p| p.to_str()), env: body.env.as_ref(), appendenv: body.appendenv.as_ref(), rc: body.rc.as_deref() };
+        let core = PtyCore::spawn_opts(argv, options, body.rows.unwrap_or(24), body.cols.unwrap_or(80), 1_000_000, true)?;
+        let t = TermSession::new(&name, core, path);
         terms.insert(name, t.clone());
         let (registry, session) = (self.terms.clone(), t.clone());
         let mut changed = t.subscribe();

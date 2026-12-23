@@ -65,7 +65,9 @@ def test_terminal_lifecycle(gateway, files_root):
             assert http.delete(f'/api/kernels/{kid}', timeout=30).status_code == 204
             assert http.get(f"/api/terminals/{a['name']}").status_code == 200
             # An rc temp dir is removed automatically once the terminal exits.
-            rct = http.post('/api/terminals', json=dict(argv=['sh', '-c', 'read line; printf "RC=%s\n" "{rcdir}"'], rc='# test rc\n')).json()
+            argv = ['sh', '-c', 'read line; . "$STARTUP"']
+            opts = dict(argv=argv, appendenv=dict(STARTUP='{rcfile}', RCDIR='{rcdir}'), rc='echo "RC=$RCDIR"')
+            rct = http.post('/api/terminals', json=opts).json()
             buf = _terminal(gateway, rct['name'])
             rcdir = next(l.removeprefix('RC=') for l in buf.splitlines() if l.startswith('RC='))
             _exited(http, rct['name'])

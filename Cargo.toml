@@ -25,7 +25,7 @@ futures-util = "0.3"
 aihist = { version = "0.1.18", default-features = false }
 kernmini = ">=0.1.28, <1"
 nix = { version = "0.32", features = ["signal"] }
-ptymini = ">=0.0.9, <1"
+ptymini = ">=0.0.12, <1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 schemars = "1"
