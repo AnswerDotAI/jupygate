@@ -227,15 +227,18 @@ fn kernel_reply(action: &str, model: &McpKernel) -> String {
     format!("{action} kernel {}{path} kernel={} language={}{guide}", model.id, model.name, model.language)
 }
 
-/// Reply blocks in order. Text blocks end their own line.
-fn stacked(blocks: impl IntoIterator<Item = Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = blocks.into_iter().collect();
-    let last = out.len().saturating_sub(1);
-    for b in &mut out[..last] {
+/// A tool result with `reply`, then any startup output. Text blocks before the last end their own line.
+fn started_result(reply: String, startup: Vec<Value>) -> Value {
+    let mut blocks = vec![text_block(reply)];
+    blocks.extend(startup);
+    let last = blocks.len() - 1;
+    for b in &mut blocks[..last] {
         if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty() && !t.ends_with('\n')).map(|t| format!("{t}\n")) { b["text"] = t.into(); }
     }
-    out
+    tool_result(blocks, false)
 }
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> { headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) }
 
 async fn resolve_kernel<B: McpBackend>(backend: &B, selector: &str, require_live: bool) -> Result<McpKernel, String> {
     let models = backend.list_kernels().await;
@@ -247,13 +250,6 @@ async fn resolve_kernel<B: McpBackend>(backend: &B, selector: &str, require_live
     };
     if require_live && !live_state(&m.execution_state) { return Err(format!("kernel {} is {}", m.id, m.execution_state)); }
     Ok(m)
-}
-
-/// Format a startup failure error if any message in `msgs` is a kernel `error`.
-pub fn startup_error(msgs: &[Msg]) -> Option<String> {
-    if !msgs.iter().any(|m| m.msg_type() == "error") { return None; }
-    let text = render_output(msgs).into_iter().filter_map(|b| b["text"].as_str().map(String::from)).collect::<Vec<_>>().join("\n");
-    Some(format!("startup failed; the kernel was stopped:\n{text}"))
 }
 
 const NO_CURRENT: &str = "no current kernel: call create or use_kernel first";
@@ -292,27 +288,17 @@ impl Mcp {
         Some(s.made.into_iter().filter_map(|(kid, auto)| auto.then_some(kid)).collect())
     }
 
-    async fn protocol(&self, sid: &str) -> Option<String> { self.sessions.read().await.get(sid).map(|s| s.protocol.clone()) }
-
-    async fn session_cancel(&self, sid: &str) -> Option<watch::Receiver<bool>> { self.sessions.read().await.get(sid).map(|s| s.session_cancel.subscribe()) }
-
-    async fn is_made(&self, sid: &str, kid: &str) -> bool { self.sessions.read().await.get(sid).is_some_and(|s| s.made.contains_key(kid)) }
+    /// Read or change session `sid`. None if there's no such session.
+    async fn session<T>(&self, sid: &str, f: impl FnOnce(&mut McpSession) -> T) -> Option<T> { self.sessions.write().await.get_mut(sid).map(f) }
 
     async fn begin_request(&self, sid: &str, request: &str) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
-        if let Some(session) = self.sessions.write().await.get_mut(sid) { session.inflight.insert(request.to_string(), tx); }
+        self.session(sid, |s| s.inflight.insert(request.to_string(), tx)).await;
         rx
     }
 
     async fn cancel_request(&self, sid: &str, request: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        let Some(tx) = sessions.get_mut(sid).and_then(|s| s.inflight.get_mut(request)) else { return false; };
-        let _ = tx.send(true);
-        true
-    }
-
-    async fn end_request(&self, sid: &str, request: &str) {
-        if let Some(session) = self.sessions.write().await.get_mut(sid) { session.inflight.remove(request); }
+        self.session(sid, |s| s.inflight.get(request).map(|tx| tx.send(true))).await.flatten().is_some()
     }
 
     /// Signal cancellation to every in-flight MCP request so gateway shutdown drains immediately.
@@ -323,9 +309,9 @@ impl Mcp {
         }
     }
 
-    async fn current(&self, sid: &str) -> Option<String> { self.sessions.read().await.get(sid).and_then(|s| s.current.clone()) }
+    async fn current(&self, sid: &str) -> Option<String> { self.session(sid, |s| s.current.clone()).await.flatten() }
 
-    async fn select(&self, sid: &str, kid: &str) { if let Some(s) = self.sessions.write().await.get_mut(sid) { s.current = Some(kid.to_string()); } }
+    async fn select(&self, sid: &str, kid: &str) { self.session(sid, |s| s.current = Some(kid.to_string())).await; }
 
     pub async fn clear_kernel(&self, kid: &str) {
         for s in self.sessions.write().await.values_mut() {
@@ -334,15 +320,7 @@ impl Mcp {
         }
     }
 
-    async fn defaults(&self, sid: &str) -> Defaults { self.sessions.read().await.get(sid).map(|s| s.defaults.clone()).unwrap_or_default() }
-
-    /// Record kernel ownership if the session is still active; returns `false` if `DELETE /mcp` ended it concurrently.
-    async fn record_made(&self, sid: &str, kid: &str, autoclose: bool) -> bool {
-        let mut sessions = self.sessions.write().await;
-        let Some(s) = sessions.get_mut(sid) else { return false; };
-        s.made.insert(kid.to_string(), autoclose);
-        true
-    }
+    async fn defaults(&self, sid: &str) -> Defaults { self.session(sid, |s| s.defaults.clone()).await.unwrap_or_default() }
 
     /// Resolve a lifecycle tool's target kernel ID: explicit selectors list & match; omitted selectors read the session's current ID directly without listing unrelated kernels.
     async fn target_id<B: McpBackend>(&self, backend: &B, sid: &str, selector: Option<&str>) -> Result<String, String> {
@@ -352,29 +330,35 @@ impl Mcp {
         Ok(kid)
     }
 
-    async fn run_startup<B: McpBackend>(&self, backend: &B, sid: &str, m: &McpKernel) -> Result<Vec<Msg>, String> {
-        let d = self.defaults(sid).await;
-        let Some(src) = d.startup.as_deref() else { return Ok(vec![]); };
-        if m.language != "python" { return Ok(vec![]); }
-        let mut cancel = self.session_cancel(sid).await.ok_or("MCP session ended")?;
+    /// Run the session's startup code if `m` is a Python kernel. Returns its output, unless the session is quiet.
+    async fn run_startup<B: McpBackend>(&self, backend: &B, sid: &str, m: &McpKernel, d: &Defaults) -> Result<Vec<Value>, String> {
+        let Some(src) = d.startup.as_deref().filter(|_| m.language == "python") else { return Ok(vec![]) };
+        let mut cancel = self.session(sid, |s| s.session_cancel.subscribe()).await.ok_or("MCP session ended")?;
         let msgs = backend.execute(&m.id, src, &mut cancel).await?;
-        match startup_error(&msgs) { Some(err) => Err(err), None => Ok(msgs) }
+        let failed = msgs.iter().any(|m| m.msg_type() == "error");
+        let output = if msgs.is_empty() || (d.quiet && !failed) { vec![] } else { render_output(&msgs) };
+        if failed {
+            return Err(format!("startup failed:\n{}", output.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")));
+        }
+        Ok(output)
     }
 
-    /// Create a kernel for `sid`, run MCP session Python startup if configured, record it for autoclose, then select it. Returns `(kid, rendered_blocks)`.
-    async fn open<B: McpBackend>(&self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>) -> Result<(String, Vec<Value>), String> {
+    /// Create a kernel for `sid`, run any startup code, record it for autoclose, then select it.
+    async fn open<B: McpBackend>(&self, backend: &B, sid: &str, kernel: &str, autoclose: bool, cwd: Option<&str>) -> Result<Value, String> {
         let d = self.defaults(sid).await;
         let req = McpCreate { kernel: kernel.to_string(), cwd: cwd.map(String::from).or_else(|| d.cwd.clone()), appendenv: merge_caller_env(d.env.as_ref()),
             launcher: "mcp" };
         let m = backend.create_kernel(req).await?;
-        let startup_msgs = match self.run_startup(backend, sid, &m).await {
-            Ok(msgs) => msgs, Err(e) => { backend.delete_kernel(&m.id).await; return Err(e); }
+        let startup = match self.run_startup(backend, sid, &m, &d).await {
+            Ok(output) => output, Err(e) => { backend.delete_kernel(&m.id).await; return Err(format!("{e}\nThe kernel was stopped.")); }
         };
-        if !self.record_made(sid, &m.id, autoclose).await { if autoclose { backend.delete_kernel(&m.id).await; } return Err("MCP session ended".into()); }
+        // `DELETE /mcp` may have ended the session meanwhile.
+        if self.session(sid, |s| s.made.insert(m.id.clone(), autoclose)).await.is_none() {
+            if autoclose { backend.delete_kernel(&m.id).await; }
+            return Err("MCP session ended".into());
+        }
         self.select(sid, &m.id).await;
-        let startup = if d.quiet { vec![] } else { render_output(&startup_msgs) };
-        let blocks = stacked([vec![text_block(kernel_reply("created", &m))], startup].concat());
-        Ok((m.id, blocks))
+        Ok(started_result(kernel_reply("created", &m), startup))
     }
 
     /// Run `code` directly on the session's current kernel ID.
@@ -391,9 +375,7 @@ impl Mcp {
         Ok(missing)
     }
 
-    async fn call_tool<B: McpBackend>(
-        &self, backend: &B, sid: &str, name: &str, args: &Map<String, Value>, cwd: Option<&str>, cancel: Option<&mut watch::Receiver<bool>>
-    ) -> Result<Value, String> {
+    async fn call_tool<B: McpBackend>(&self, backend: &B, sid: &str, name: &str, args: &Map<String, Value>, cwd: Option<&str>) -> Result<Value, String> {
         match name {
             "list_kernels" => {
                 let current = self.current(sid).await;
@@ -412,8 +394,7 @@ impl Mcp {
             "create" => {
                 let kernel = required_arg(args, "kernel")?;
                 let autoclose = bool_arg(args, "autoclose")?.unwrap_or(true);
-                let (_, blocks) = self.open(backend, sid, kernel, autoclose, cwd).await?;
-                Ok(tool_result(blocks, false))
+                self.open(backend, sid, kernel, autoclose, cwd).await
             }
             "use_kernel" => {
                 let m = resolve_kernel(backend, required_arg(args, "kernel")?, true).await?;
@@ -426,16 +407,13 @@ impl Mcp {
                 self.clear_kernel(&kid).await;
                 Ok(text_result(format!("deleted kernel {kid}")))
             }
-            "exec" => self.execute(backend, sid, args, cancel.expect("execution calls register cancellation")).await,
             "restart" => {
                 let kid = self.target_id(backend, sid, arg(args, "kernel")?).await?;
-                let quiet = self.defaults(sid).await.quiet;
-                let owned = self.is_made(sid, &kid).await;
+                let defaults = self.session(sid, |s| s.made.contains_key(&kid).then(|| s.defaults.clone())).await.flatten();
                 match backend.restart_kernel(&kid).await {
                     Some(Ok(m)) => {
-                        let startup_msgs = if owned { self.run_startup(backend, sid, &m).await? } else { vec![] };
-                        let startup = if quiet { vec![] } else { render_output(&startup_msgs) };
-                        Ok(tool_result(stacked([vec![text_block(format!("restarted kernel {kid}"))], startup].concat()), false))
+                        let startup = match &defaults { Some(d) => self.run_startup(backend, sid, &m, d).await?, None => vec![] };
+                        Ok(started_result(format!("restarted kernel {kid}"), startup))
                     }
                     Some(Err(e)) => { if backend.kernel_state(&kid).await.is_none() { self.clear_kernel(&kid).await; } Err(e) }
                     None => Err("kernel disappeared".into()),
@@ -457,7 +435,7 @@ impl Mcp {
                 return json_response(StatusCode::OK, rpc_error(id, -32602, "params.rustygate was renamed to params.jupygate; upgrade clikernel"), None);
             }
             let protocol = negotiated_protocol(&msg);
-            let known = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+            let known = header(&headers, "mcp-session-id");
             let defaults = msg.pointer("/params/jupygate").map(defaults_of).unwrap_or_default();
             let sid = self.initialize_session(known, protocol, defaults).await;
             let result = json!({
@@ -469,12 +447,13 @@ impl Mcp {
             });
             return json_response(StatusCode::OK, rpc_result(id, result), Some(&sid));
         }
-        let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
-        if sid.is_empty() { return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32000, "missing Mcp-Session-Id"), None); }
-        let Some(protocol) = self.protocol(sid).await else {
+        let Some(sid) = header(&headers, "mcp-session-id") else {
+            return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32000, "missing Mcp-Session-Id"), None);
+        };
+        let Some(protocol) = self.session(sid, |s| s.protocol.clone()).await else {
             return json_response(StatusCode::NOT_FOUND, rpc_error(id, -32000, "unknown Mcp-Session-Id"), None);
         };
-        if let Some(sent) = headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()) && sent != protocol {
+        if let Some(sent) = header(&headers, "mcp-protocol-version") && sent != protocol {
             return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32000, format!("expected MCP-Protocol-Version {protocol}")), None);
         }
         if method == "notifications/cancelled" {
@@ -495,17 +474,17 @@ impl Mcp {
                     Err(e) => return json_response(StatusCode::OK, rpc_result(id, error_result(e)), None),
                 };
                 args.remove("cwd");
-                let request = request_key(&id);
-                let mut cancel = match (name == "exec", request.as_deref()) {
-                    (true, Some(request)) => Some(self.begin_request(sid, request).await),
-                    (true, None) => return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32600, "tools/call needs a string or number id"), None),
-                    (false, _) => None,
-                };
-                let result = self.call_tool(backend, sid, name, &args, cwd.as_deref(), cancel.as_mut()).await;
-                if let Some(request) = &request && cancel.is_some() { self.end_request(sid, request).await; }
-                if cancel.as_ref().is_some_and(|rx| *rx.borrow()) { return StatusCode::ACCEPTED.into_response(); }
-                let result = match result { Ok(v) => v, Err(e) => error_result(e) };
-                rpc_result(id, result)
+                let result = if name == "exec" {
+                    let Some(request) = request_key(&id) else {
+                        return json_response(StatusCode::BAD_REQUEST, rpc_error(id, -32600, "tools/call needs a string or number id"), None);
+                    };
+                    let mut cancel = self.begin_request(sid, &request).await;
+                    let result = self.execute(backend, sid, &args, &mut cancel).await;
+                    self.session(sid, |s| s.inflight.remove(&request)).await;
+                    if *cancel.borrow() { return StatusCode::ACCEPTED.into_response(); }
+                    result
+                } else { self.call_tool(backend, sid, name, &args, cwd.as_deref()).await };
+                rpc_result(id, result.unwrap_or_else(error_result))
             }
             _ => rpc_error(id, -32601, format!("method not found: {method}")),
         };
@@ -514,7 +493,7 @@ impl Mcp {
 
     pub async fn handle_delete<B: McpBackend>(&self, backend: &B, headers: HeaderMap) -> Response {
         if !origin_ok(&headers) { return StatusCode::FORBIDDEN.into_response(); }
-        let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let sid = header(&headers, "mcp-session-id").unwrap_or("");
         let Some(kids) = self.end_session(sid).await else { return StatusCode::NOT_FOUND.into_response(); };
         for kid in kids { if backend.delete_kernel(&kid).await { self.clear_kernel(&kid).await; } }
         StatusCode::NO_CONTENT.into_response()
