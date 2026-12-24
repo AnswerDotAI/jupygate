@@ -46,7 +46,8 @@ impl ChannelRx {
 }
 
 // The kernel binds each endpoint as it boots. Retry transient connects, including a TCP handshake that stalls.
-async fn connect_retry<T, F: Future<Output = zmtpmini::Result<T>>>(deadline: Instant, open: impl Fn() -> F) -> Result<T, String> {
+async fn connect_retry<T, F: Future<Output = zmtpmini::Result<T>>>(open: impl Fn() -> F) -> Result<T, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut delay = Duration::from_millis(5);
     loop {
         let result = time::timeout(Duration::from_secs(5), open()).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
@@ -58,32 +59,28 @@ async fn connect_retry<T, F: Future<Output = zmtpmini::Result<T>>>(deadline: Ins
 
 impl KernelChannels {
     /// Connect the four channels, subscribe to IOPub, and wait for the kernel's info reply and live output subscription.
-    pub async fn connect(info: &kernmini::ConnectionInfo, username: &str, timeout: Duration) -> Result<(Arc<Self>, Vec<ChannelRx>, Value), String> {
-        let ready = async {
-            let session = Arc::new(Session::new(info.key.as_bytes(), username));
-            let closed = CancellationToken::new();
-            let addr = |port| info.address(port).map_err(|e| e.to_string());
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let reader = |name, socket| ChannelRx { name, socket, session: session.clone(), closed: closed.clone() };
-            let dealer = async |name, port| {
-                let addr = addr(port)?;
-                let d = connect_retry(deadline, || Dealer::connect(&addr, Some(session.id().as_bytes()))).await?;
-                let (rx, tx) = d.with_max_frame(MAX_FRAME).split();
-                Ok::<_, String>((reader(name, rx), tx))
-            };
-            let (mut shell, shell_tx) = dealer("shell", info.shell_port).await?;
-            let (control, control_tx) = dealer("control", info.control_port).await?;
-            let (stdin, stdin_tx) = dealer("stdin", info.stdin_port).await?;
-            let ep = addr(info.iopub_port)?;
-            let mut sub = connect_retry(deadline, || Sub::connect(&ep)).await?.with_max_frame(MAX_FRAME);
-            sub.subscribe(b"").await.map_err(|e| e.to_string())?;
-            let mut iopub = reader("iopub", sub.into_reader());
-            let outs = HashMap::from([(shell.name, shell_tx), (control.name, control_tx), (stdin.name, stdin_tx)]);
-            let ch = Arc::new(Self { session, outs, closed, hb_addr: addr(info.hb_port)?, hb: Mutex::new(None) });
-            let info = wait_ready(&ch, &mut shell, &mut iopub).await?;
-            Ok((ch, vec![shell, control, stdin, iopub], info))
+    pub async fn connect(info: &kernmini::ConnectionInfo, username: &str) -> Result<(Arc<Self>, Vec<ChannelRx>, Value), String> {
+        let session = Arc::new(Session::new(info.key.as_bytes(), username));
+        let closed = CancellationToken::new();
+        let addr = |port| info.address(port).map_err(|e| e.to_string());
+        let reader = |name, socket| ChannelRx { name, socket, session: session.clone(), closed: closed.clone() };
+        let dealer = async |name, port| {
+            let addr = addr(port)?;
+            let d = connect_retry(|| Dealer::connect(&addr, Some(session.id().as_bytes()))).await?;
+            let (rx, tx) = d.with_max_frame(MAX_FRAME).split();
+            Ok::<_, String>((reader(name, rx), (name, tx)))
         };
-        time::timeout(timeout, ready).await.map_err(|_| "kernel startup timed out".to_string())?
+        let (mut shell, shell_tx) = dealer("shell", info.shell_port).await?;
+        let (control, control_tx) = dealer("control", info.control_port).await?;
+        let (stdin, stdin_tx) = dealer("stdin", info.stdin_port).await?;
+        let addr_iopub = addr(info.iopub_port)?;
+        let mut sub = connect_retry(|| Sub::connect(&addr_iopub)).await?.with_max_frame(MAX_FRAME);
+        sub.subscribe(b"").await.map_err(|e| e.to_string())?;
+        let mut iopub = reader("iopub", sub.into_reader());
+        let outs = HashMap::from([shell_tx, control_tx, stdin_tx]);
+        let ch = Arc::new(Self { session, outs, closed, hb_addr: addr(info.hb_port)?, hb: Mutex::new(None) });
+        let info = wait_ready(&ch, &mut shell, &mut iopub).await?;
+        Ok((ch, vec![shell, control, stdin, iopub], info))
     }
 
     /// Stop pending reads and writes from this channel generation, including handles retained by a running request.

@@ -2,14 +2,14 @@
 
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::Json;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use tokio::task;
 
-use crate::api::err;
+use crate::api::{Reply, fail};
 
 /// The kernel started when a request names neither a kernel nor an argv.
 pub const DEFAULT: &str = "py";
@@ -43,8 +43,8 @@ pub async fn list_specs() -> Json<KernelSpecs> {
     Json(KernelSpecs { default: DEFAULT, kernelspecs: specs().await.into_iter().map(|(k, v)| (k, v.into())).collect() })
 }
 
-pub async fn get_spec(UrlPath(name): UrlPath<String>) -> Response {
-    match specs().await.remove(&name) { Some(s) => Json(KernelSpec::from(s)).into_response(), None => err(StatusCode::NOT_FOUND, "no such kernelspec") }
+pub async fn get_spec(UrlPath(name): UrlPath<String>) -> Reply<Json<KernelSpec>> {
+    specs().await.remove(&name).map(|s| Json(s.into())).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such kernelspec"))
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>() -> crate::openapi::RouteSet<S> {

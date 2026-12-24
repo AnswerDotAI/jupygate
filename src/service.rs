@@ -54,11 +54,9 @@ fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> 
 fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<Config> {
     let (mut workdir, mut root, mut env_file, mut token_file, mut server) = (".".to_string(), ".".to_string(), None, None, vec![]);
     let mut opts = crate::bootstrap::BootstrapOpts::default();
-    let usage = usage(meta);
     let mut args = args.iter().cloned();
     while let Some(a) = args.next() {
-        if opts.parse_flag(&a, &mut args, &usage)? { continue; }
-        let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{usage}"));
+        let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{}", usage(meta)));
         match a.as_str() {
             "--workdir" => workdir = val()?,
             "--root" => root = val()?,
@@ -68,7 +66,7 @@ fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[S
                 let p = absolute(val()?)?;
                 server.extend([a, p.display().to_string()]);
             }
-            _ => server.push(a),
+            _ => { if !opts.parse_flag(&a, &mut val)? { server.push(a) } }
         }
     }
     server.extend(["--root".into(), existing(&root, "files root", Path::is_dir)?.display().to_string()]);
@@ -162,9 +160,7 @@ fn service_path(meta: &ServiceMeta, manager: Manager, home: &Path) -> PathBuf {
 fn write_service(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| format!("service path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, contents).map_err(|e| format!("cannot write {}: {e}", temp.display()))?;
-    fs::rename(&temp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(target_os = "macos")]
@@ -243,12 +239,13 @@ fn control(meta: &ServiceMeta, action: &str) -> Result<i32> {
     let path = service_path(meta, manager, &home()?);
     if !path.exists() { return Err(format!("{} service is not installed", meta.bin)); }
     match (manager, action) {
-        #[cfg(target_os = "macos")] (Manager::Launchd, "start") => launchd_start(meta, &path).map(|_| 0), #[cfg(target_os = "macos")]
-        (Manager::Launchd, "stop") => launchd_stop(meta).map(|_| 0), #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")] (Manager::Launchd, "start") => launchd_start(meta, &path).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "stop") => launchd_stop(meta).map(|_| 0),
+        #[cfg(target_os = "macos")]
         (Manager::Launchd, "restart") if launchd_loaded(meta) => checked(Command::new("launchctl").args(["kickstart", "-k", &launch_target(meta)])).map(|_| 0),
-        #[cfg(target_os = "macos")] (Manager::Launchd, "restart") => launchd_start(meta, &path).map(|_| 0), #[cfg(target_os = "macos")]
-        (Manager::Launchd, "status") => Command::new("launchctl").args(["print", &launch_target(meta)]).status().map(|s| s.code().unwrap_or(1))
-            .map_err(|e| format!("cannot run launchctl: {e}")),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "restart") => launchd_start(meta, &path).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "status") => Command::new("launchctl").args(["print", &launch_target(meta)]).status()
+            .map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run launchctl: {e}")),
         (Manager::Systemd, "start" | "stop" | "restart" | "status") => systemctl(&[action, meta.unit], action != "status"),
         _ => Err(format!("unknown service command {action}\n{}", usage(meta)))
     }

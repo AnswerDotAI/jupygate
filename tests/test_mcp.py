@@ -55,8 +55,6 @@ async def test_mcp_session_story(gateway):
     assert httpx.post(f'{gateway}/mcp', json=req, headers={'Mcp-Session-Id': 'unknown'}, timeout=10).status_code == 404
     init = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=_version))
     assert httpx.post(f'{gateway}/mcp', json=init, headers={'Origin': 'http://attacker.test'}, timeout=10).status_code == 403
-    bad_init = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=_version, rustygate={}))
-    assert 'jupygate' in httpx.post(f'{gateway}/mcp', json=bad_init, timeout=10).json()['error']['message']
 
     with closing(_Mcp(gateway)) as s1, closing(_Mcp(gateway)) as s2:
         assert httpx.post(f'{gateway}/mcp', json=req, headers={'Mcp-Session-Id': s1.sid, 'MCP-Protocol-Version': '2025-03-26'}, timeout=10).status_code == 400

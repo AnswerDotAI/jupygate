@@ -22,14 +22,14 @@ pub mod term;
 pub use api::err;
 pub use server::{cull_cutoff, should_cull};
 
-use api::{Body, Qry};
+use api::{Body, Qry, Reply, bad_request, fail};
 use axum::Router;
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json, Response};
-use gateway::{GatewayKernel, KernelModel, Kernels, LaunchInput};
-use mcp::{Mcp, McpBackend, McpCreate, McpHost, McpKernel};
+use axum::response::Json;
+use gateway::{GatewayKernel, KernelModel, Kernels, LaunchInput, no_kernel};
+use mcp::{Mcp, McpBackend};
 use serde_json::Value;
 use sessions::Sessions;
 use std::collections::HashMap;
@@ -49,66 +49,43 @@ pub struct AppState {
     pub mcp: Arc<Mcp>
 }
 
-impl McpHost for AppState { fn mcp(&self) -> &Mcp { &self.mcp } }
-
 impl AppState {
-    async fn kernel_models(&self) -> Vec<KernelModel> {
-        let mut ms = self.kernels.models().await;
-        self.mcp.add_connections(&mut ms).await;
-        ms
-    }
-
     pub(crate) async fn kernel_model(&self, kid: &str) -> Option<KernelModel> {
-        let mut m = self.kernels.model(kid).await?;
+        let mut m = self.kernels.get(kid).await?.model().await;
         self.mcp.add_connections([&mut m]).await;
         Some(m)
     }
 
-    pub(crate) async fn delete_kernel(&self, kid: &str) -> bool {
-        let ok = self.kernels.delete(kid).await;
-        if ok {
-            self.mcp.clear_kernel(kid).await;
-            self.sessions.remove_by_kernel(kid).await;
-        }
-        ok
-    }
-
-    pub(crate) async fn restart_kernel(&self, kid: &str) -> Option<Result<KernelModel, gateway::RestartError>> {
-        let mut res = self.kernels.restart(kid).await?;
-        match &mut res {
-            Ok(m) => self.mcp.add_connections([m]).await,
-            Err(_) => {
-                self.mcp.clear_kernel(kid).await;
-                self.sessions.remove_by_kernel(kid).await;
-            }
-        }
-        Some(res)
+    async fn forget_kernel(&self, kid: &str) {
+        self.mcp.clear_kernel(kid).await;
+        self.sessions.remove_by_kernel(kid).await;
     }
 }
 
 impl McpBackend for AppState {
-    async fn list_kernels(&self) -> Vec<McpKernel> { self.kernel_models().await.into_iter().map(Into::into).collect() }
+    type Entry = gateway::KernelMux;
+    fn mcp(&self) -> &Mcp { &self.mcp }
+    fn pool(&self) -> &Arc<Kernels> { &self.kernels }
 
-    async fn get_kernel(&self, kid: &str) -> Option<McpKernel> { self.kernel_model(kid).await.map(Into::into) }
-
-    async fn kernel_state(&self, kid: &str) -> Option<(String, String)> {
-        let gk = self.kernels.get(kid).await?;
-        Some((gk.lifecycle.launch.name.clone(), gk.lifecycle.execution_state().await.to_string()))
+    async fn kernel_models(&self) -> Vec<KernelModel> {
+        let mut ms = vec![];
+        for gk in self.kernels.list().await { ms.push(gk.model().await); }
+        self.mcp.add_connections(&mut ms).await;
+        ms
     }
 
-    async fn create_kernel(&self, req: McpCreate) -> Result<McpKernel, String> { Ok(self.kernels.create(req.into_launch_input(), None).await?.into()) }
+    async fn create_kernel(&self, input: LaunchInput) -> Reply<KernelModel> { self.kernels.launch(input, None).await }
 
-    async fn execute(&self, kid: &str, code: &str, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<Vec<session::Msg>, String> {
-        self.kernels.pool.mcp_execute(kid, code, cancel).await
+    async fn delete_kernel(&self, kid: &str) -> bool {
+        let ok = self.kernels.delete(kid).await.is_some();
+        if ok { self.forget_kernel(kid).await; }
+        ok
     }
 
-    async fn delete_kernel(&self, kid: &str) -> bool { self.delete_kernel(kid).await }
-
-    async fn restart_kernel(&self, kid: &str) -> Option<Result<McpKernel, String>> {
-        Some(self.restart_kernel(kid).await?.map(Into::into).map_err(gateway::RestartError::into_message))
+    async fn restart_kernel(&self, kid: &str) -> Reply<KernelModel> {
+        if let Err(e) = self.kernels.restart(kid).await { self.forget_kernel(kid).await; return Err(e); }
+        self.kernel_model(kid).await.ok_or_else(no_kernel)
     }
-
-    async fn interrupt_kernel(&self, kid: &str) -> Option<Result<(), String>> { self.kernels.pool.interrupt(kid).await }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -124,57 +101,41 @@ struct CreateKernelBody {
     cwd: Option<String>, cull_idle: Option<f64>
 }
 
-async fn create_kernel(State(app): State<AppState>, Body(b): Body<CreateKernelBody>) -> Response {
-    if let Some(s) = b.cull_idle && (!s.is_finite() || s < 0.0) { return err(StatusCode::BAD_REQUEST, "cull_idle must be a non-negative number of seconds"); }
-    if let Some(p) = b.path.as_deref() && let Err(e) = paths::canonical_rel(&app.root, p) { return err(StatusCode::BAD_REQUEST, &e); }
+async fn create_kernel(State(app): State<AppState>, Body(b): Body<CreateKernelBody>) -> Reply<(StatusCode, Json<KernelModel>)> {
+    if b.cull_idle.is_some_and(|s| !s.is_finite() || s < 0.0) { return Err(bad_request("cull_idle must be a non-negative number of seconds")); }
+    if let Some(p) = b.path.as_deref() { paths::canonical_rel(&app.root, p).map_err(bad_request)?; }
     let input = LaunchInput { name: b.name, argv: b.argv, env: b.env, appendenv: b.appendenv, cwd: b.cwd, cull_idle: b.cull_idle, ..LaunchInput::default() };
-    match app.kernels.create(input, b.path).await {
-        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
-        Err(e) => {
-            let code = if e.starts_with("unknown kernel") || e.contains("cannot be combined with argv") { StatusCode::BAD_REQUEST }
-            else { StatusCode::INTERNAL_SERVER_ERROR };
-            err(code, &format!("kernel failed to start: {e}"))
-        }
-    }
+    Ok((StatusCode::CREATED, Json(app.kernels.launch(input, b.path).await?)))
 }
 
-async fn get_kernel(State(app): State<AppState>, Path(kid): Path<String>) -> Response {
-    match app.kernel_model(&kid).await { Some(m) => Json(m).into_response(), None => err(StatusCode::NOT_FOUND, "no such kernel") }
+async fn get_kernel(State(app): State<AppState>, Path(kid): Path<String>) -> Reply<Json<KernelModel>> {
+    app.kernel_model(&kid).await.map(Json).ok_or_else(no_kernel)
 }
 
-async fn delete_kernel(State(app): State<AppState>, Path(kid): Path<String>) -> Response {
-    match app.delete_kernel(&kid).await { true => StatusCode::NO_CONTENT.into_response(), false => err(StatusCode::NOT_FOUND, "no such kernel") }
+async fn delete_kernel(State(app): State<AppState>, Path(kid): Path<String>) -> Reply<StatusCode> {
+    if app.delete_kernel(&kid).await { Ok(StatusCode::NO_CONTENT) } else { Err(no_kernel()) }
 }
 
-async fn interrupt(State(app): State<AppState>, Path(kid): Path<String>) -> Response {
-    match app.kernels.pool.interrupt(&kid).await {
-        Some(Ok(())) => StatusCode::NO_CONTENT.into_response(), Some(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        None => err(StatusCode::NOT_FOUND, "no such kernel")
-    }
+async fn interrupt(State(app): State<AppState>, Path(kid): Path<String>) -> Reply<StatusCode> {
+    app.kernels.interrupt(&kid).await.map(|()| StatusCode::NO_CONTENT)
 }
 
-async fn restart(State(app): State<AppState>, Path(kid): Path<String>) -> Response {
-    match app.restart_kernel(&kid).await {
-        Some(Ok(m)) => Json(m).into_response(), Some(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.message()),
-        None => err(StatusCode::NOT_FOUND, "no such kernel")
-    }
-}
+async fn restart(State(app): State<AppState>, Path(kid): Path<String>) -> Reply<Json<KernelModel>> { app.restart_kernel(&kid).await.map(Json) }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ChannelsQ { session_id: Option<String> }
 
-async fn channels_ws(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<AppState>, Path(kid): Path<String>, Qry(q): Qry<ChannelsQ>) -> Response {
-    if !server::origin_ok(&headers) { return err(StatusCode::FORBIDDEN, "Origin does not match Host"); }
-    let Some(gk) = app.kernels.get(&kid).await else { return err(StatusCode::NOT_FOUND, "no such kernel"); };
-    let sid = q.session_id;
-    ws.on_upgrade(move |socket| kernel_client(socket, app.kernels, gk, sid))
+async fn channels_ws(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<AppState>, Path(kid): Path<String>, Qry(q): Qry<ChannelsQ>) -> Reply {
+    if !server::origin_ok(&headers) { return Err(fail(StatusCode::FORBIDDEN, "Origin does not match Host")); }
+    let gk = app.kernels.get(&kid).await.ok_or_else(no_kernel)?;
+    Ok(ws.on_upgrade(move |socket| kernel_client(socket, app.kernels, gk, q.session_id)))
 }
 
 async fn kernel_client(socket: WebSocket, kernels: Arc<Kernels>, gk: Arc<GatewayKernel>, sid: Option<String>) {
     let kid = gk.kid().to_string();
     mux_core::serve_ws(socket, gk.core().clone(), sid, move |session_id, msg| {
-        let (pool, kid) = (kernels.pool.clone(), kid.clone());
-        async move { pool.handle_msg(&kid, &session_id, msg).await }
+        let (kernels, kid) = (kernels.clone(), kid.clone());
+        async move { kernels.handle_msg(&kid, &session_id, msg).await }
     }).await;
 }
 
@@ -215,14 +176,14 @@ pub fn main() {
     // Safety: main() is still single-threaded before starting the Tokio runtime.
     unsafe { bootstrap::init_cli(&bootstrap::JUPYGATE, &o.bootstrap); }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(async move {
-        let kernels = Arc::new(Kernels::new(root.clone()));
+        let kernels = Arc::new(Kernels::new(root.clone(), "jupygate"));
         let sessions = Arc::new(Sessions::new());
         let terminals = Arc::new(Terminals::new(root.clone()));
         let app = AppState { kernels, sessions, terminals, mcp: Arc::new(Mcp::default()), token, trust_loopback: o.trust_loopback, root: Arc::new(root) };
         let (listener, self_url) = o.bind().unwrap_or_else(|e| { eprintln!("bind failed: {e}"); process::exit(2) });
         SELF_URL.set(self_url).expect("set once");
         let cull_idle = o.cull_idle;
-        server::spawn_cull(app.clone(), move |a| async move { for kid in a.kernels.idle(cull_idle).await { a.delete_kernel(&kid).await; } });
+        server::spawn_cull(app.clone(), move |a| async move { for kid in a.kernels.idle(cull_idle, |_, _| false).await { a.delete_kernel(&kid).await; } });
         let signal = server::shutdown_with_mcp(o.exit_with_parent, app.mcp.clone());
         server::serve_router(listener, o.tls, o.host(), router(app.clone()), signal).await;
         app.kernels.shutdown().await;

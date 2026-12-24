@@ -1,6 +1,5 @@
 //! Provision Python only for gateways that don't already have an environment.
 
-use crate::contents::atomic_write;
 use crate::kernelspec::DEFAULT;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,20 +25,13 @@ impl EnvSpec {
 pub struct BootstrapOpts { pub myenv: bool, pub env_dir: Option<PathBuf>, pub base: Option<PathBuf> }
 
 impl BootstrapOpts {
-    pub fn parse_flag(&mut self, flag: &str, args: &mut dyn Iterator<Item = String>, usage: &str) -> Result<bool, String> {
-        let mut path = || args.next().map(PathBuf::from).ok_or_else(|| format!("{flag} needs a value\n{usage}"));
+    /// Read one of the bootstrap flags, or return false.
+    pub fn parse_flag(&mut self, flag: &str, val: crate::server::FlagValue<'_>) -> Result<bool, String> {
         match flag {
-            "--myenv" => self.myenv = true, "--env-dir" => self.env_dir = Some(path()?),
-            "--base" => self.base = Some(std::path::absolute(path()?).map_err(|e| e.to_string())?), _ => return Ok(false)
+            "--myenv" => self.myenv = true, "--env-dir" => self.env_dir = Some(val()?.into()),
+            "--base" => self.base = Some(std::path::absolute(val()?).map_err(|e| e.to_string())?), _ => return Ok(false)
         }
         Ok(true)
-    }
-
-    pub fn validate(&self, usage: &str) -> Result<(), String> {
-        if self.myenv && (self.env_dir.is_some() || self.base.is_some()) {
-            return Err(format!("--myenv cannot be combined with --env-dir or --base\n{usage}"));
-        }
-        Ok(())
     }
 
     pub(crate) fn explicit_dir(&self, spec: &EnvSpec) -> Option<PathBuf> { self.env_dir.clone().or_else(|| env_path(spec.env_dir_var)) }
@@ -108,8 +100,7 @@ fn provision(spec: &EnvSpec, uv_bin: &Path, python: &Path, prefix: &Path, pins: 
     run(uv(uv_bin).args(["pip", "install", "--python"]).arg(python).args(["-r", "-"]), Some(&resolved))?;
     if py_spec(prefix).is_none() { return Err(format!("missing {DEFAULT} kernelspec under {}", prefix.display())); }
     let text = format!("{}{}\n{protected}", spec.owner(), resolved.trim_end());
-    atomic_write(pins, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", pins.display()))?;
-    Ok(())
+    fs::create_dir_all(pins.parent().unwrap()).and_then(|()| fs::write(pins, text)).map_err(|e| format!("cannot write {}: {e}", pins.display()))
 }
 
 fn prepare_system(spec: &EnvSpec, protect: &str) -> Result<PathBuf, String> {
@@ -158,7 +149,7 @@ pub fn ensure_env(spec: &EnvSpec, dir: &Path, base: Option<&Path>, refresh: bool
         let bin = ensure_uv(uv_dir(spec).as_deref())?;
         if fresh {
             run(uv(&bin).args(["--python-preference", "system", "venv", "--system-site-packages", "--python", &spec.python()]).arg(dir), None)?;
-            atomic_write(&pins, owner.as_bytes()).map_err(|e| e.to_string())?;
+            fs::write(&pins, &owner).map_err(|e| e.to_string())?;
         }
         provision(spec, &bin, &python, dir, &pins, "")?;
     }
