@@ -1,11 +1,11 @@
 //! Terminals: gateway-hosted ptys, siblings of kernels. REST + a terminado-compatible websocket at `/terminals/websocket/{name}`, over ptymini's Rust core. Text frames carry JSON arrays: `setup`, `stdout`, `gap`, `disconnect` out; `stdin`, `set_size` in.
 
-use crate::api::Body;
+use crate::api::{Body, Fail, Reply, fail};
 use crate::paths;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::Json;
 use ptymini::{PtyCore, SpawnOptions};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -46,6 +46,11 @@ impl TermSession {
         tokio::task::spawn_blocking(move || s.core.terminate(force)).await.unwrap_or(false)
     }
 }
+
+/// The reply when a terminal can't start
+pub fn start_failed(e: impl std::fmt::Display) -> Fail { fail(StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed to start: {e}")) }
+
+pub fn no_terminal() -> Fail { fail(StatusCode::NOT_FOUND, "no such terminal") }
 
 /// Named-session registry: get-or-create by name or binding, list, terminate.
 pub struct Terminals { terms: Arc<Mutex<HashMap<String, Arc<TermSession>>>>, argv: Vec<String>, root: PathBuf, next: AtomicUsize }
@@ -89,14 +94,12 @@ impl Terminals {
     }
 
     /// Atomically reuse a live terminal matching `path` or `name`, or invoke `build` and spawn a bound terminal.
-    pub fn create_bound(
-        &self, name: Option<&str>, path: Option<String>, build: impl FnOnce() -> Result<TermCreateBody, (StatusCode, String)>
-    ) -> Result<Arc<TermSession>, (StatusCode, String)> {
+    pub fn create_bound(&self, name: Option<&str>, path: Option<String>, build: impl FnOnce() -> Reply<TermCreateBody>) -> Reply<Arc<TermSession>> {
         let mut terms = self.lock_live();
         if let Some(p) = path.as_deref() && let Some(t) = terms.values().find(|t| t.path.as_deref() == Some(p)) { return Ok(t.clone()); }
         if let Some(n) = name && let Some(t) = terms.get(n) { return Ok(t.clone()); }
         let body = build()?;
-        self.spawn_locked(&mut terms, body, path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed to start: {e}")))
+        self.spawn_locked(&mut terms, body, path).map_err(start_failed)
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<TermSession>> { self.lock_live().get(name).cloned() }
@@ -131,27 +134,22 @@ pub struct TermCreateBody {
 
 async fn list_terms(State(app): State<crate::AppState>) -> Json<Vec<TermModel>> { Json(app.terminals.models()) }
 
-async fn create_term(State(app): State<crate::AppState>, Body(b): Body<TermCreateBody>) -> Response {
-    match app.terminals.create(b) {
-        Ok(t) => (StatusCode::CREATED, Json(t.model())).into_response(),
-        Err(e) => crate::api::err(StatusCode::INTERNAL_SERVER_ERROR, &format!("terminal failed to start: {e}")),
-    }
+async fn create_term(State(app): State<crate::AppState>, Body(b): Body<TermCreateBody>) -> Reply<(StatusCode, Json<TermModel>)> {
+    Ok((StatusCode::CREATED, Json(app.terminals.create(b).map_err(start_failed)?.model())))
 }
 
-async fn get_term(State(app): State<crate::AppState>, Path(name): Path<String>) -> Response {
-    match app.terminals.get(&name) { Some(t) => Json(t.model()).into_response(), None => crate::api::err(StatusCode::NOT_FOUND, "no such terminal") }
+async fn get_term(State(app): State<crate::AppState>, Path(name): Path<String>) -> Reply<Json<TermModel>> {
+    app.terminals.get(&name).map(|t| Json(t.model())).ok_or_else(no_terminal)
 }
 
-async fn delete_term(State(app): State<crate::AppState>, Path(name): Path<String>) -> Response {
-    match app.terminals.delete(&name).await {
-        true => StatusCode::NO_CONTENT.into_response(), false => crate::api::err(StatusCode::NOT_FOUND, "no such terminal")
-    }
+async fn delete_term(State(app): State<crate::AppState>, Path(name): Path<String>) -> Reply<StatusCode> {
+    if app.terminals.delete(&name).await { Ok(StatusCode::NO_CONTENT) } else { Err(no_terminal()) }
 }
 
-async fn channel(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<crate::AppState>, Path(name): Path<String>) -> Response {
-    if !crate::server::origin_ok(&headers) { return crate::api::err(StatusCode::FORBIDDEN, "Origin does not match Host"); }
-    let Some(t) = app.terminals.get(&name) else { return crate::api::err(StatusCode::NOT_FOUND, "no such terminal"); };
-    ws.on_upgrade(move |socket| client_session(socket, t))
+async fn channel(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<crate::AppState>, Path(name): Path<String>) -> Reply {
+    if !crate::server::origin_ok(&headers) { return Err(fail(StatusCode::FORBIDDEN, "Origin does not match Host")); }
+    let t = app.terminals.get(&name).ok_or_else(no_terminal)?;
+    Ok(ws.on_upgrade(move |socket| client_session(socket, t)))
 }
 
 /// Incrementally decode UTF-8 bytes, holding an incomplete trailing sequence in `carry` until more bytes arrive (or replacing it with U+FFFD when `flush` is true).

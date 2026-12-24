@@ -8,10 +8,29 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub fn err(code: StatusCode, msg: &str) -> Response { (code, Json(ErrMsg { message: msg.into() })).into_response() }
+/// An error reply, in the `ErrMsg` shape. Handlers and their helpers return it with `?`.
+#[derive(Clone, Debug)]
+pub struct Fail(pub StatusCode, pub String);
+
+pub type Reply<T = Response> = Result<T, Fail>;
+
+pub fn fail(code: StatusCode, msg: impl Into<String>) -> Fail { Fail(code, msg.into()) }
+pub fn bad_request(msg: impl Into<String>) -> Fail { fail(StatusCode::BAD_REQUEST, msg) }
+
+pub fn err(code: StatusCode, msg: &str) -> Response { fail(code, msg).into_response() }
+
+impl IntoResponse for Fail { fn into_response(self) -> Response { (self.0, Json(ErrMsg { message: self.1 })).into_response() } }
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        fail(if e.kind() == std::io::ErrorKind::PermissionDenied { StatusCode::FORBIDDEN } else { StatusCode::INTERNAL_SERVER_ERROR }, e.to_string())
+    }
+}
 
 #[derive(Serialize, JsonSchema)]
 pub struct ErrMsg { pub message: String }
+
+impl From<tokio::task::JoinError> for Fail { fn from(e: tokio::task::JoinError) -> Self { fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) } }
 
 /// A JSON request body, deserialized into `T`. An absent body reads as `{}`, so required fields report themselves; errors answer in the `ErrMsg` shape.
 pub struct Body<T>(pub T);

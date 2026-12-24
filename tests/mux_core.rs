@@ -4,7 +4,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn aborted_reply_and_state_transitions_reconcile() {
-    let core = MuxCore::new("k1".into(), 16, "jupygate");
+    let core = MuxCore::new("jupygate");
     let mut request = Msg::new(&core.session, "shell", "execute_request", json!({}));
     let mut running = core.begin_collector(&mut request);
     let mut reply = Msg::new(&core.session, "shell", "execute_reply", json!({"status": "aborted"}));
@@ -25,9 +25,9 @@ async fn aborted_reply_and_state_transitions_reconcile() {
     core.mark_busy(next.msg_id().into());
     assert!(core.is_running());
     assert!(core.transition(ChannelState::Dead));
-    assert!(core.is_dead() && !core.is_running());
+    assert!(!core.is_running());
     assert_eq!(core.check_admission(), Err(ExecError::Dead));
     assert_eq!(running2.collect(|_| true).await.unwrap_err(), ExecError::Dead);
     assert!(!core.transition(ChannelState::ChannelLost { reason: "late drop".into() }));
-    assert!(core.is_dead());
+    assert_eq!(core.check_admission(), Err(ExecError::Dead));
 }

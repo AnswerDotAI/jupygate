@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "jupygate",
-    "version": "0.1.2"
+    "version": "0.2.1"
   },
   "paths": {
     "/": {
@@ -688,7 +688,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CreateSessionBody"
+                "$ref": "#/components/schemas/SessionBody"
               }
             }
           }
@@ -769,7 +769,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PatchSessionBody"
+                "$ref": "#/components/schemas/SessionBody"
               }
             }
           }
@@ -1383,7 +1383,7 @@
           "kernel"
         ]
       },
-      "CreateSessionBody": {
+      "SessionBody": {
         "type": "object",
         "properties": {
           "path": {
@@ -1424,7 +1424,8 @@
               }
             ]
           }
-        }
+        },
+        "description": "The body of a create or an update"
       },
       "KernelSpecRef": {
         "type": "object",
@@ -1456,49 +1457,6 @@
             "type": [
               "string",
               "null"
-            ]
-          }
-        }
-      },
-      "PatchSessionBody": {
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "type": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "kernel": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/KernelSpecRef"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "notebook": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/LegacyNotebook"
-              },
-              {
-                "type": "null"
-              }
             ]
           }
         }

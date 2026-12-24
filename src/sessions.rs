@@ -1,8 +1,8 @@
 //! Stock Jupyter `/api/sessions` registry: maps notebook/file paths to kernels.
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Json, Response};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Json};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -10,8 +10,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::{Body, err};
+use crate::api::{Body, Fail, Reply, bad_request, fail};
 use crate::gateway::{KernelModel, LaunchInput};
+use crate::mcp::McpBackend;
 use crate::server::{StartOutcome, StartTable};
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -21,7 +22,7 @@ pub struct SessionModel { pub id: String, pub path: String, pub name: String, #[
 struct SessionRecord { id: String, path: String, name: String, type_: String, kernel_id: String }
 
 #[derive(Default)]
-pub struct Sessions { by_id: RwLock<HashMap<String, SessionRecord>>, starting: StartTable<Result<SessionModel, (StatusCode, String)>> }
+pub struct Sessions { by_id: RwLock<HashMap<String, SessionRecord>>, starting: StartTable<Reply<SessionModel>> }
 
 impl Sessions {
     pub fn new() -> Self { Self::default() }
@@ -57,104 +58,81 @@ struct KernelSpecRef { id: Option<String>, name: Option<String> }
 #[derive(Deserialize, JsonSchema)]
 struct LegacyNotebook { path: Option<String>, name: Option<String> }
 
+/// The body of a create or an update
 #[derive(Deserialize, JsonSchema)]
-struct CreateSessionBody {
+struct SessionBody {
     path: Option<String>, name: Option<String>, #[serde(rename = "type")] type_: Option<String>, kernel: Option<KernelSpecRef>, notebook: Option<LegacyNotebook>
 }
 
-#[derive(Deserialize, JsonSchema)]
-struct PatchSessionBody {
-    path: Option<String>, name: Option<String>, #[serde(rename = "type")] type_: Option<String>, kernel: Option<KernelSpecRef>, notebook: Option<LegacyNotebook>
+async fn start_kernel_for(app: &AppState, name: Option<String>, path: &str) -> Reply<KernelModel> {
+    app.kernels.launch(LaunchInput { name, ..Default::default() }, Some(path.into())).await
 }
 
-async fn start_kernel_for(app: &AppState, kernel_name: Option<String>, path: &str) -> Result<KernelModel, (StatusCode, String)> {
-    let input = LaunchInput { name: kernel_name, ..LaunchInput::default() };
-    app.kernels.create(input, Some(path.to_string())).await.map_err(|e| {
-        let code = if e.starts_with("unknown kernel") { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
-        (code, format!("kernel failed to start: {e}"))
-    })
-}
+fn no_session() -> Fail { fail(StatusCode::NOT_FOUND, "no such session") }
 
 async fn list_sessions(State(app): State<AppState>) -> Json<Vec<SessionModel>> { Json(app.sessions.list(&app).await) }
 
-async fn create_session(State(app): State<AppState>, Body(b): Body<CreateSessionBody>) -> Response {
-    let (path, type_) = if let Some(nb) = b.notebook { let p = nb.name.or(nb.path).or(b.path); (p, Some("notebook".to_string())) } else { (b.path, b.type_) };
-    let Some(path) = path else { return err(StatusCode::BAD_REQUEST, "Missing field in JSON data: path"); };
-    let path = path.trim_matches('/').to_string();
-    if let Err(e) = crate::paths::resolve(&app.root, &path) { return err(StatusCode::BAD_REQUEST, &e); }
+fn check_path(app: &AppState, path: &str) -> Reply<String> {
+    let path = path.trim_matches('/');
+    crate::paths::resolve(&app.root, path).map_err(bad_request)?;
+    Ok(path.into())
+}
+
+async fn create_session(State(app): State<AppState>, Body(b): Body<SessionBody>) -> Reply {
+    let (path, type_) = match b.notebook { Some(nb) => (nb.name.or(nb.path).or(b.path), None), None => (b.path, b.type_) };
+    let path = check_path(&app, &path.ok_or_else(|| bad_request("Missing field in JSON data: path"))?)?;
     let type_ = type_.unwrap_or_else(|| "notebook".into());
     let name = b.name.unwrap_or_else(|| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let kref = b.kernel.unwrap_or_default();
 
     let outcome = app.sessions.starting.get_or_start(&path, || app.sessions.by_path(&app, &path), || async {
-        let kernel = if let Some(kid) = kref.id.as_deref().filter(|s| !s.is_empty()) {
-            match app.kernel_model(kid).await { Some(m) => m, None => start_kernel_for(&app, kref.name.clone(), &path).await? }
-        } else { start_kernel_for(&app, kref.name.clone(), &path).await? };
+        let given = match kref.id.as_deref().filter(|s| !s.is_empty()) { Some(kid) => app.kernel_model(kid).await, None => None };
+        let kernel = match given { Some(m) => m, None => start_kernel_for(&app, kref.name.clone(), &path).await? };
         let id = Uuid::new_v4().to_string();
         let rec = SessionRecord { id: id.clone(), path: path.clone(), name: name.clone(), type_: type_.clone(), kernel_id: kernel.id.clone() };
         app.sessions.by_id.write().await.insert(id.clone(), rec);
         Ok(SessionModel { id, path: path.clone(), name: name.clone(), type_: type_.clone(), kernel })
-    }).await;
+    }).await?;
 
-    let model = match outcome { Ok(StartOutcome::Created(m) | StartOutcome::Reused(m)) => m, Err((code, msg)) => return err(code, &msg) };
-    let mut resp = (StatusCode::CREATED, Json(&model)).into_response();
-    if let Ok(loc) = HeaderValue::from_str(&format!("/api/sessions/{}", model.id)) { resp.headers_mut().insert(header::LOCATION, loc); }
-    resp
+    let (StartOutcome::Created(model) | StartOutcome::Reused(model)) = outcome;
+    Ok((StatusCode::CREATED, [(header::LOCATION, format!("/api/sessions/{}", model.id))], Json(model)).into_response())
 }
 
-async fn get_session(State(app): State<AppState>, Path(sid): Path<String>) -> Response {
-    match app.sessions.get(&app, &sid).await { Some(m) => Json(m).into_response(), None => err(StatusCode::NOT_FOUND, "no such session") }
+async fn get_session(State(app): State<AppState>, Path(sid): Path<String>) -> Reply<Json<SessionModel>> {
+    app.sessions.get(&app, &sid).await.map(Json).ok_or_else(no_session)
 }
 
-async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Body(b): Body<PatchSessionBody>) -> Response {
-    let Some(current_path) = app.sessions.by_id.read().await.get(&sid).map(|r| r.path.clone()) else { return err(StatusCode::NOT_FOUND, "no such session"); };
-    let path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| p.trim_matches('/').to_string());
-    if let Some(p) = &path && let Err(e) = crate::paths::resolve(&app.root, p) { return err(StatusCode::BAD_REQUEST, &e); }
-    let kernel = b.kernel.unwrap_or_default();
-    let existing = kernel.id.filter(|s| !s.is_empty());
-    let started = if let Some(id) = &existing {
-        if app.kernels.get(id).await.is_none() { return err(StatusCode::BAD_REQUEST, &format!("No such kernel: {id}")); }
-        None
-    } else if let Some(name) = kernel.name.filter(|s| !s.is_empty()) {
-        match start_kernel_for(&app, Some(name), path.as_deref().unwrap_or(&current_path)).await {
-            Ok(m) => Some(m.id), Err((code, msg)) => return err(code, &msg)
-        }
-    } else { None };
-
-    // The session may have been renamed, switched or deleted during startup.
-    let displaced = {
-        let mut map = app.sessions.by_id.write().await;
-        if let Some(p) = &path && map.iter().any(|(id, r)| id != &sid && r.path == *p) {
-            Err(err(StatusCode::CONFLICT, &format!("session already exists for {p:?}")))
-        } else if let Some(rec) = map.get_mut(&sid) {
-            if let Some(p) = path { rec.path = p; }
-            if let Some(name) = b.name { rec.name = name; }
-            if let Some(typ) = b.type_ { rec.type_ = typ; }
-            let old = existing.or_else(|| started.clone()).map(|id| std::mem::replace(&mut rec.kernel_id, id));
-            Ok(old.filter(|kid| !map.values().any(|r| r.kernel_id == *kid)))
-        } else { Err(err(StatusCode::NOT_FOUND, "no such session")) }
-    };
-    match displaced {
-        Err(response) => { if let Some(kid) = started { app.delete_kernel(&kid).await; } return response; }
-        Ok(Some(kid)) => {
-            app.kernels.delete(&kid).await;
-            app.mcp.clear_kernel(&kid).await;
-        }
-        Ok(None) => (),
+async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Body(b): Body<SessionBody>) -> Reply<Json<SessionModel>> {
+    let current = app.sessions.by_id.read().await.get(&sid).cloned().ok_or_else(no_session)?;
+    let path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| check_path(&app, &p)).transpose()?;
+    let KernelSpecRef { id, name } = b.kernel.unwrap_or_default();
+    let (id, name) = (id.filter(|s| !s.is_empty()), name.filter(|s| !s.is_empty()));
+    if let Some(id) = &id && app.kernels.get(id).await.is_none() { return Err(bad_request(format!("No such kernel: {id}"))); }
+    let kid = if id.is_none() && name.is_some() { Some(start_kernel_for(&app, name, path.as_deref().unwrap_or(&current.path)).await?.id) } else { id };
+    let mut sessions = app.sessions.by_id.write().await;
+    if let Some(p) = &path && sessions.values().any(|r| r.id != sid && r.path == *p) {
+        return Err(fail(StatusCode::CONFLICT, format!("session already exists for {p:?}")));
     }
+    let rec = sessions.get_mut(&sid).ok_or_else(no_session)?;
+    if let Some(path) = path { rec.path = path; }
+    if let Some(name) = b.name { rec.name = name; }
+    if let Some(type_) = b.type_ { rec.type_ = type_; }
+    let replaced = kid.map(|kid| std::mem::replace(&mut rec.kernel_id, kid)).filter(|old| !sessions.values().any(|r| r.kernel_id == *old));
+    drop(sessions);
+    if let Some(kid) = replaced { app.delete_kernel(&kid).await; }
     get_session(State(app), Path(sid)).await
 }
 
-async fn delete_session(State(app): State<AppState>, Path(sid): Path<String>) -> Response {
-    let Some(rec) = app.sessions.by_id.write().await.remove(&sid) else { return err(StatusCode::NOT_FOUND, "no such session"); };
+async fn delete_session(State(app): State<AppState>, Path(sid): Path<String>) -> Reply<StatusCode> {
+    let rec = app.sessions.by_id.write().await.remove(&sid).ok_or_else(no_session)?;
     app.delete_kernel(&rec.kernel_id).await;
-    StatusCode::NO_CONTENT.into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 crate::routes! {
     pub get "/api/sessions" => list_sessions ret(Vec<SessionModel>),
-    pub post "/api/sessions" => create_session body(CreateSessionBody) ret(SessionModel),
+    pub post "/api/sessions" => create_session body(SessionBody) ret(SessionModel),
     pub get "/api/sessions/{sid}" => get_session ret(SessionModel),
-    pub patch "/api/sessions/{sid}" => patch_session body(PatchSessionBody) ret(SessionModel),
+    pub patch "/api/sessions/{sid}" => patch_session body(SessionBody) ret(SessionModel),
     pub delete "/api/sessions/{sid}" => delete_session,
 }

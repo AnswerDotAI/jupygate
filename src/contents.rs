@@ -1,9 +1,8 @@
 //! Pure-disk Jupyter `/api/contents` operations and reusable file helpers.
 
-use axum::body::Bytes;
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{IntoResponse, Json};
 use base64::Engine;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crate::AppState;
-use crate::api::{Body, Qry, err};
+use crate::api::{Body, Qry, Reply, bad_request, fail};
 use crate::paths;
 
 pub fn b64() -> base64::engine::GeneralPurpose { base64::engine::general_purpose::STANDARD }
@@ -118,9 +117,8 @@ pub struct ContentsModel {
 }
 
 /// Cheap stat-only Jupyter contents model (`content` and `format` are `None`).
-pub fn stat_model(root: &Path, abs: &Path) -> Option<ContentsModel> { metadata_model(root, abs, fs::metadata(abs).ok()?) }
-
-fn metadata_model(root: &Path, abs: &Path, md: fs::Metadata) -> Option<ContentsModel> {
+pub fn stat_model(root: &Path, abs: &Path) -> Option<ContentsModel> {
+    let md = fs::metadata(abs).ok()?;
     let rel = abs.strip_prefix(root).ok()?.to_string_lossy().into_owned();
     let name = if rel.is_empty() { String::new() } else { abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
     let typ = if md.is_dir() { "directory" } else if name.ends_with(".ipynb") { "notebook" } else { "file" };
@@ -136,42 +134,40 @@ fn clean_rel(rel: &str) -> String { rel.trim_matches('/').to_string() }
 
 /// Validate `rel` stays inside canonical `root` (rejecting `..` and symlink escapes).
 /// Returns `(logical_abs_under_root, canonical_real_path)`.
-fn checked_path(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf), (StatusCode, String)> {
-    let abs = paths::resolve(root, rel).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let canon_root = root.canonicalize().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let real = paths::realpath(&canon_root, rel).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+fn checked_path(root: &Path, rel: &str) -> Reply<(PathBuf, PathBuf)> {
+    let abs = paths::resolve(root, rel).map_err(bad_request)?;
+    let canon_root = root.canonicalize()?;
+    let real = paths::realpath(&canon_root, rel).map_err(bad_request)?;
     Ok((abs, real))
 }
 
 fn entry_exists(p: &Path) -> bool { p.symlink_metadata().is_ok() }
 
 /// Read a Jupyter contents model from disk under `root`.
-pub fn get_model(root: &Path, rel: &str, content: bool, req_type: Option<&str>, req_format: Option<&str>) -> Result<ContentsModel, (StatusCode, String)> {
+pub fn get_model(root: &Path, rel: &str, content: bool, req_type: Option<&str>, req_format: Option<&str>) -> Reply<ContentsModel> {
     let rel = clean_rel(rel);
     let (abs, _) = checked_path(root, &rel)?;
-    let mut m = stat_model(root, &abs).ok_or_else(|| (StatusCode::NOT_FOUND, format!("file or directory does not exist: {rel:?}")))?;
+    let mut m = stat_model(root, &abs).ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {rel:?}")))?;
     if let Some(t) = req_type {
         match (t, m.type_.as_str()) {
             ("directory", "directory") | ("notebook", "notebook") | ("file", "file") => {} ("file", "notebook") => { m.type_ = "file".into(); }
-            ("directory" | "notebook" | "file", actual) => return Err((StatusCode::BAD_REQUEST, format!("{rel:?} is a {actual}, not a {t}"))), _ => {}
+            ("directory" | "notebook" | "file", actual) => return Err(bad_request(format!("{rel:?} is a {actual}, not a {t}"))), _ => {}
         }
     }
     if !content { return Ok(m); }
-    let read = || fs::read(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     let (payload, format) = match m.type_.as_str() {
         "directory" => {
-            let mut entries: Vec<ContentsModel> = fs::read_dir(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.flatten()
-                .filter_map(|e| stat_model(root, &e.path())).collect();
+            let mut entries: Vec<ContentsModel> = fs::read_dir(&abs)?.flatten().filter_map(|e| stat_model(root, &e.path())).collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             (serde_json::to_value(entries).expect("models serialize"), "json")
         }
-        "notebook" => (serde_json::from_slice(&read()?).map_err(|e| (StatusCode::BAD_REQUEST, format!("unreadable notebook: {e}")))?, "json"),
+        "notebook" => (serde_json::from_slice(&fs::read(&abs)?).map_err(|e| bad_request(format!("unreadable notebook: {e}")))?, "json"),
         _ => {
-            let bytes = read()?;
+            let bytes = fs::read(&abs)?;
             let (body, fmt) = match req_format {
                 Some("base64") => (b64().encode(bytes), "base64"),
-                Some("text") => (String::from_utf8(bytes).map_err(|_| (StatusCode::BAD_REQUEST, "file is not UTF-8".into()))?, "text"),
-                None => encode_bytes(bytes), Some(other) => return Err((StatusCode::BAD_REQUEST, format!("invalid format {other:?}")))
+                Some("text") => (String::from_utf8(bytes).map_err(|_| bad_request("file is not UTF-8"))?, "text"), None => encode_bytes(bytes),
+                Some(other) => return Err(bad_request(format!("invalid format {other:?}")))
             };
             m.mimetype = Some(guess_mimetype(&abs, Some(fmt)));
             (Value::String(body), fmt)
@@ -197,41 +193,44 @@ pub struct PostBody { pub copy_from: Option<String>, pub ext: Option<String>, #[
 pub struct PatchBody { pub path: String }
 
 /// Save a file, notebook, or directory at `rel` under `root`. Returns `(model, created)`.
-pub fn save_model(root: &Path, rel: &str, body: PutBody) -> Result<(ContentsModel, bool), (StatusCode, String)> {
-    if body.copy_from.is_some() { return Err((StatusCode::BAD_REQUEST, "Cannot copy with PUT, only POST".into())); }
+pub fn save_model(root: &Path, rel: &str, body: PutBody) -> Reply<(ContentsModel, bool)> {
+    if body.copy_from.is_some() { return Err(bad_request("Cannot copy with PUT, only POST")); }
     let rel = clean_rel(rel);
     let (abs, _) = checked_path(root, &rel)?;
     let existed = entry_exists(&abs);
     let typ = match body.type_.as_deref() {
         Some("") | None => { if rel.ends_with(".ipynb") { "notebook" } else { "file" } } Some(t @ ("directory" | "file" | "notebook")) => t,
-        Some(other) => return Err((StatusCode::BAD_REQUEST, format!("invalid type {other:?}")))
+        Some(other) => return Err(bad_request(format!("invalid type {other:?}")))
     };
     let model = if typ == "directory" {
-        if abs.is_file() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing file"))); }
-        fs::create_dir_all(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        stat_model(root, &abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "saved directory disappeared".into()))?
+        if abs.is_file() { return Err(fail(StatusCode::CONFLICT, format!("{rel:?} is an existing file"))); }
+        fs::create_dir_all(&abs)?;
+        stat_model(root, &abs).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "saved directory disappeared"))?
     } else {
-        if abs.is_dir() { return Err((StatusCode::CONFLICT, format!("{rel:?} is an existing directory"))); }
+        if abs.is_dir() { return Err(fail(StatusCode::CONFLICT, format!("{rel:?} is an existing directory"))); }
         write_content(root, &abs, typ, body.content, body.format.as_deref())?
     };
     Ok((model, !existed))
 }
 
-fn write_content(root: &Path, abs: &Path, typ: &str, content: Option<Value>, format: Option<&str>) -> Result<ContentsModel, (StatusCode, String)> {
+fn write_content(root: &Path, abs: &Path, typ: &str, content: Option<Value>, format: Option<&str>) -> Reply<ContentsModel> {
     let bytes = match content {
-        Some(Value::String(s)) => decode_bytes(&s, format).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        Some(Value::String(s)) => decode_bytes(&s, format).map_err(bad_request)?,
         other if typ == "notebook" => {
             let nb = other.unwrap_or_else(empty_notebook);
-            if !nb.is_object() { return Err((StatusCode::BAD_REQUEST, "notebook content must be a JSON object or string".into())); }
+            if !nb.is_object() { return Err(bad_request("notebook content must be a JSON object or string")); }
             let mut bytes = serde_json::to_vec_pretty(&nb).expect("notebook JSON serializes");
             bytes.push(b'\n');
             bytes
         }
         None => Vec::new(),
-        Some(_) => return Err((StatusCode::BAD_REQUEST, "file content must be a string".into())),
+        Some(_) => return Err(bad_request("file content must be a string")),
     };
-    let md = atomic_write(abs, &bytes).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    metadata_model(root, abs, md).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "saved path outside root".into()))
+    if let Some(parent) = abs.parent() { fs::create_dir_all(parent)?; }
+    // A plain write keeps the permissions and links of an existing file.
+    if typ == "notebook" { atomic_write(abs, &bytes)?; }
+    else { fs::write(abs, &bytes)?; }
+    stat_model(root, abs).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "saved file disappeared"))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -260,43 +259,41 @@ fn next_untitled_path(dir: &Path, base: &str, ext: &str, sep: &str) -> PathBuf {
     (1..).map(|n| dir.join(format!("{base}{sep}{n}{ext}"))).find(|cand| !entry_exists(cand)).unwrap()
 }
 
-fn validate_ext(ext: &str) -> Result<(), (StatusCode, String)> {
-    if ext.contains('/') || ext.contains('\\') || ext.contains('\0') || ext.contains("..") {
-        return Err((StatusCode::BAD_REQUEST, format!("invalid extension: {ext:?}")));
-    }
+fn validate_ext(ext: &str) -> Reply<()> {
+    if ext.contains('/') || ext.contains('\\') || ext.contains('\0') || ext.contains("..") { return Err(bad_request(format!("invalid extension: {ext:?}"))); }
     Ok(())
 }
 
-fn check_dest(root: &Path, dst_abs: &Path) -> Result<(), (StatusCode, String)> {
-    let rel = dst_abs.strip_prefix(root).map_err(|_| (StatusCode::BAD_REQUEST, "destination escapes served root".into()))?.to_string_lossy();
+fn check_dest(root: &Path, dst_abs: &Path) -> Reply<()> {
+    let rel = dst_abs.strip_prefix(root).map_err(|_| bad_request("destination escapes served root"))?.to_string_lossy();
     checked_path(root, &rel)?;
     Ok(())
 }
 
 /// Handle stock Jupyter `POST /api/contents/{dir}`: copy `copy_from` or create untitled file/notebook/dir.
-pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Result<ContentsModel, (StatusCode, String)> {
+pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<ContentsModel> {
     let dir_rel = clean_rel(dir_rel);
     let (dir_abs, dir_real) = checked_path(root, &dir_rel)?;
-    if dir_abs.is_file() { return Err((StatusCode::BAD_REQUEST, "Cannot POST to files, use PUT instead.".into())); }
-    if !dir_abs.is_dir() { return Err((StatusCode::NOT_FOUND, format!("No such directory: {dir_rel:?}"))); }
+    if dir_abs.is_file() { return Err(bad_request("Cannot POST to files, use PUT instead.")); }
+    if !dir_abs.is_dir() { return Err(fail(StatusCode::NOT_FOUND, format!("No such directory: {dir_rel:?}"))); }
     if let Some(copy_from) = body.copy_from {
         let src_rel = clean_rel(&copy_from);
         let (src_abs, src_real) = checked_path(root, &src_rel)?;
-        if !entry_exists(&src_abs) { return Err((StatusCode::NOT_FOUND, format!("file or directory does not exist: {src_rel:?}"))); }
-        let src_name = src_abs.file_name().ok_or_else(|| (StatusCode::BAD_REQUEST, "cannot copy root directory".into()))?.to_string_lossy();
+        if !entry_exists(&src_abs) { return Err(fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {src_rel:?}"))); }
+        let src_name = src_abs.file_name().ok_or_else(|| bad_request("cannot copy root directory"))?.to_string_lossy();
         let dst_abs = next_copy_path(&dir_abs, &src_name);
         check_dest(root, &dst_abs)?;
         if src_abs.is_dir() {
-            if dir_real.starts_with(&src_real) { return Err((StatusCode::BAD_REQUEST, "cannot copy a directory into itself".into())); }
-            copy_dir_recursive(&src_abs, &dst_abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        } else { fs::copy(&src_abs, &dst_abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?; }
-        return stat_model(root, &dst_abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "copied file disappeared".into()));
+            if dir_real.starts_with(&src_real) { return Err(bad_request("cannot copy a directory into itself")); }
+            copy_dir_recursive(&src_abs, &dst_abs)?;
+        } else { fs::copy(&src_abs, &dst_abs)?; }
+        return stat_model(root, &dst_abs).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "copied file disappeared"));
     }
     let ext = body.ext.unwrap_or_default();
     validate_ext(&ext)?;
     let typ = match body.type_.as_deref() {
         Some("") | None => { if ext == ".ipynb" { "notebook" } else { "file" } } Some(t @ ("directory" | "file" | "notebook")) => t,
-        Some(other) => return Err((StatusCode::BAD_REQUEST, format!("Unexpected model type: {other:?}")))
+        Some(other) => return Err(bad_request(format!("Unexpected model type: {other:?}")))
     };
     let target = match typ {
         "directory" => next_untitled_path(&dir_abs, "Untitled Folder", "", " "), "notebook" => next_untitled_path(&dir_abs, "Untitled", ".ipynb", ""),
@@ -304,76 +301,66 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Result<Content
     };
     check_dest(root, &target)?;
     if typ != "directory" { return write_content(root, &target, typ, None, None); }
-    fs::create_dir(&target).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    stat_model(root, &target).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "created directory disappeared".into()))
+    fs::create_dir(&target)?;
+    stat_model(root, &target).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "created directory disappeared"))
 }
 
 /// Rename a file or directory on disk under `root` without overwriting an existing destination.
-pub fn rename_disk(root: &Path, old_rel: &str, new_rel: &str) -> Result<ContentsModel, (StatusCode, String)> {
+pub fn rename_disk(root: &Path, old_rel: &str, new_rel: &str) -> Reply<ContentsModel> {
     let old_rel = clean_rel(old_rel);
     let new_rel = clean_rel(new_rel);
     let (old_abs, _) = checked_path(root, &old_rel)?;
     let (new_abs, _) = checked_path(root, &new_rel)?;
-    if !entry_exists(&old_abs) { return Err((StatusCode::NOT_FOUND, format!("file or directory does not exist: {old_rel:?}"))); }
+    if !entry_exists(&old_abs) { return Err(fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {old_rel:?}"))); }
     if old_rel != new_rel {
-        if entry_exists(&new_abs) { return Err((StatusCode::CONFLICT, format!("File already exists: {new_rel}"))); }
-        if let Some(parent) = new_abs.parent() { fs::create_dir_all(parent).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?; }
-        fs::rename(&old_abs, &new_abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if entry_exists(&new_abs) { return Err(fail(StatusCode::CONFLICT, format!("File already exists: {new_rel}"))); }
+        if let Some(parent) = new_abs.parent() { fs::create_dir_all(parent)?; }
+        fs::rename(&old_abs, &new_abs)?;
     }
-    stat_model(root, &new_abs).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "renamed file disappeared".into()))
+    stat_model(root, &new_abs).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "renamed file disappeared"))
 }
 
 /// Delete a file, symlink, or empty directory on disk under `root`. Validates the parent directory stays inside canonical `root` so symlink entries themselves can be deleted safely.
-pub fn delete_disk(root: &Path, rel: &str) -> Result<(), (StatusCode, String)> {
+pub fn delete_disk(root: &Path, rel: &str) -> Reply<()> {
     let rel = clean_rel(rel);
-    let abs = paths::resolve(root, &rel).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    if abs == root { return Err((StatusCode::BAD_REQUEST, "cannot delete the served root".into())); }
+    let abs = paths::resolve(root, &rel).map_err(bad_request)?;
+    if abs == root { return Err(bad_request("cannot delete the served root")); }
     let parent_rel = Path::new(&rel).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     checked_path(root, &parent_rel)?;
-    let md = fs::symlink_metadata(&abs).map_err(|_| (StatusCode::NOT_FOUND, format!("file or directory does not exist: {rel:?}")))?;
+    let md = fs::symlink_metadata(&abs).map_err(|_| fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {rel:?}")))?;
     if md.is_dir() {
-        if fs::read_dir(&abs).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?.next().is_some() {
-            return Err((StatusCode::BAD_REQUEST, format!("Directory {rel:?} not empty")));
-        }
-        fs::remove_dir(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else { fs::remove_file(&abs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?; }
+        if fs::read_dir(&abs).map_err(|e| bad_request(e.to_string()))?.next().is_some() { return Err(bad_request(format!("Directory {rel:?} not empty"))); }
+        fs::remove_dir(&abs)?;
+    } else { fs::remove_file(&abs)?; }
     Ok(())
 }
 
-async fn get_root(State(app): State<AppState>, Qry(q): Qry<GetQ>) -> Response { get_path(State(app), AxPath(String::new()), Qry(q)).await }
+async fn get_root(State(app): State<AppState>, Qry(q): Qry<GetQ>) -> Reply { get_path(State(app), AxPath(String::new()), Qry(q)).await }
 
-async fn get_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Qry(q): Qry<GetQ>) -> Response {
-    let content = match q.content {
-        None | Some(1) => true, Some(0) => false, Some(other) => return err(StatusCode::BAD_REQUEST, &format!("Content {other} is invalid"))
-    };
-    if let Some(fmt) = q.format.as_deref() && !matches!(fmt, "text" | "base64") { return err(StatusCode::BAD_REQUEST, &format!("Format {fmt:?} is invalid")); }
-    match get_model(&app.root, &rel, content, q.type_.as_deref(), q.format.as_deref()) { Ok(m) => Json(m).into_response(), Err((code, msg)) => err(code, &msg) }
+async fn get_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Qry(q): Qry<GetQ>) -> Reply {
+    let content = match q.content { None | Some(1) => true, Some(0) => false, Some(other) => return Err(bad_request(format!("Content {other} is invalid"))) };
+    if let Some(fmt) = q.format.as_deref() && !matches!(fmt, "text" | "base64") { return Err(bad_request(format!("Format {fmt:?} is invalid"))); }
+    Ok(Json(get_model(&app.root, &rel, content, q.type_.as_deref(), q.format.as_deref())?).into_response())
 }
 
-async fn put_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PutBody>) -> Response {
-    match save_model(&app.root, &rel, body) {
-        Ok((m, created)) => (if created { StatusCode::CREATED } else { StatusCode::OK }, Json(m)).into_response(), Err((code, msg)) => err(code, &msg)
-    }
+async fn put_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PutBody>) -> Reply {
+    let (m, created) = save_model(&app.root, &rel, body)?;
+    Ok((if created { StatusCode::CREATED } else { StatusCode::OK }, Json(m)).into_response())
 }
 
-fn parse_optional_post(bytes: &Bytes) -> Result<PostBody, Response> {
-    if bytes.is_empty() { return Ok(PostBody::default()); }
-    serde_json::from_slice(bytes).map_err(|e| err(StatusCode::BAD_REQUEST, &e.to_string()))
+async fn post_root(State(app): State<AppState>, body: Body<PostBody>) -> Reply { post_path(State(app), AxPath(String::new()), body).await }
+
+async fn post_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PostBody>) -> Reply {
+    Ok((StatusCode::CREATED, Json(post_in_dir(&app.root, &rel, body)?)).into_response())
 }
 
-async fn post_root(State(app): State<AppState>, bytes: Bytes) -> Response { post_path(State(app), AxPath(String::new()), bytes).await }
-
-async fn post_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, bytes: Bytes) -> Response {
-    let body = match parse_optional_post(&bytes) { Ok(b) => b, Err(r) => return r };
-    match post_in_dir(&app.root, &rel, body) { Ok(m) => (StatusCode::CREATED, Json(m)).into_response(), Err((code, msg)) => err(code, &msg) }
+async fn patch_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PatchBody>) -> Reply {
+    Ok(Json(rename_disk(&app.root, &rel, &body.path)?).into_response())
 }
 
-async fn patch_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PatchBody>) -> Response {
-    match rename_disk(&app.root, &rel, &body.path) { Ok(m) => Json(m).into_response(), Err((code, msg)) => err(code, &msg) }
-}
-
-async fn delete_path(State(app): State<AppState>, AxPath(rel): AxPath<String>) -> Response {
-    match delete_disk(&app.root, &rel) { Ok(()) => StatusCode::NO_CONTENT.into_response(), Err((code, msg)) => err(code, &msg) }
+async fn delete_path(State(app): State<AppState>, AxPath(rel): AxPath<String>) -> Reply {
+    delete_disk(&app.root, &rel)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 crate::routes! {

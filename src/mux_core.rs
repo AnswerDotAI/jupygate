@@ -1,5 +1,6 @@
 //! Shared kernel mux mechanics: single `ChannelState` machine, typed `ExecError`, bounded client queues, single-socket session binding, collector registration, stdin parent repair, and legacy WebSocket framing.
 
+use aihist::output::{TEXT_MAX, TEXT_MIMES};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
@@ -55,6 +56,9 @@ pub enum ChannelState {
     /// Kernel process exited or shut down.
     Dead,
 }
+
+/// Frames that can wait for a slow client
+const QUEUE_MAX: usize = 1000;
 
 /// A bounded live connection. Overflow ends the connection, never a partial event stream.
 struct ClientQueue { tx: mpsc::Sender<Message>, closed: Notify }
@@ -119,11 +123,17 @@ impl Running {
         None
     }
 
-    /// Collect messages accepted by `keep` until execution completes, bounding retained text to `aihist::output::TEXT_MAX` while continuing to drain messages to completion.
+    /// Collect the messages that `keep` accepts until execution completes. Text beyond the newest `aihist::output::TEXT_MAX` bytes is dropped, and a message at the front says how much.
     pub async fn collect(&mut self, mut keep: impl FnMut(&Msg) -> bool) -> Result<Vec<Msg>, ExecError> {
-        let mut buf = BoundedOutputs::default();
-        while let Some(msg) = self.next().await { let msg = msg?; if keep(&msg) { buf.push(msg); } }
-        Ok(buf.finish())
+        let mut out = Outputs::default();
+        while let Some(msg) = self.next().await { let msg = msg?; if keep(&msg) { out.push(msg); } }
+        if out.dropped > 0 || out.text > TEXT_MAX { out.trim(TEXT_MAX - 64); } // Room for the marker
+        if out.dropped > 0 {
+            let name = out.msgs.front().and_then(|m| m.content["name"].as_str()).unwrap_or("stdout");
+            let marker = json!({"name": name, "text": format!("[{} bytes of output removed]\n", out.dropped)});
+            out.msgs.push_front(self.core.iopub_msg(&Map::new(), "stream", marker));
+        }
+        Ok(out.msgs.into())
     }
 
     /// Answer a pending `input_request` directly on `core`'s live channels.
@@ -135,154 +145,55 @@ impl Running {
     }
 }
 
-fn value_text_len(v: &Value) -> usize {
-    match v { Value::String(s) => s.len(), Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::len).sum(), _ => 0 }
+/// The bytes of text in an output
+fn text_len(m: &Msg) -> usize {
+    let len = |v: &Value| match v { Value::String(s) => s.len(), Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::len).sum(), _ => 0 };
+    let (c, data) = (&m.content, m.content["data"].as_object());
+    len(&c["text"]) + len(&c["traceback"]) + data.map_or(0, |d| TEXT_MIMES.iter().filter_map(|k| d.get(*k)).map(len).sum())
 }
 
-fn msg_text_len(m: &Msg) -> usize {
-    match m.msg_type() {
-        "stream" => value_text_len(&m.content["text"]),
-        "error" => m.content["traceback"].as_array().map(|a| a.iter().map(value_text_len).sum())
-            .unwrap_or_else(|| value_text_len(&m.content["ename"]) + value_text_len(&m.content["evalue"])),
-        "display_data" | "execute_result" => {
-            m.content["data"].as_object().map(|d| aihist::output::TEXT_MIMES.iter().filter_map(|k| d.get(*k)).map(value_text_len).sum()).unwrap_or(0)
-        }
-        _ => 0,
-    }
-}
-
-/// Trim `s` from the front so `[<dropped> bytes of output removed]\n<tail>` fits within `max` bytes.
-fn trim_tail_fit(s: &mut String, max: usize, prior_dropped: usize) {
-    if prior_dropped == 0 && s.len() <= max { return; }
-    let mut b = 0usize;
-    let mut marker = String::new();
-    for _ in 0..3 {
-        let total = prior_dropped + b;
-        marker = format!("[{total} bytes of output removed]\n");
-        let keep = max.saturating_sub(marker.len());
-        let next_b = s.ceil_char_boundary(s.len().saturating_sub(keep));
-        if next_b == b { break; }
-        b = next_b;
-    }
-    let tail = s.split_off(b);
-    s.clear();
-    s.reserve(marker.len() + tail.len());
-    s.push_str(&marker);
-    s.push_str(&tail);
-}
-
-struct KeptEntry { msg: Msg, text_bytes: usize, dropped: usize }
-
+/// An execution's outputs, with same-name stream chunks joined. `text` is the bytes of text held, and `dropped` the bytes removed.
 #[derive(Default)]
-struct BoundedOutputs { entries: VecDeque<KeptEntry>, total_text: usize, evicted_text: usize }
+struct Outputs { msgs: VecDeque<Msg>, text: usize, dropped: usize }
 
-impl BoundedOutputs {
-    fn push(&mut self, mut msg: Msg) {
-        let max = aihist::output::TEXT_MAX;
-        let slack = max + (max / 4);
-        match msg.msg_type() {
-            "stream" => {
-                let text = aihist::output::text_str(&msg.content["text"]);
-                let name = msg.content["name"].as_str().unwrap_or("stdout");
-                if let Some(last) = self.entries.back_mut() && last.msg.msg_type() == "stream" && last.msg.content["name"].as_str().unwrap_or("stdout") == name
-                {
-                    if let Some(Value::String(buf)) = last.msg.content.get_mut("text") {
-                        buf.push_str(&text);
-                        last.text_bytes += text.len();
-                        self.total_text += text.len();
-                        if buf.len() > slack {
-                            let cut = buf.ceil_char_boundary(buf.len() - max);
-                            buf.drain(..cut);
-                            last.dropped += cut;
-                            last.text_bytes -= cut;
-                            self.total_text -= cut;
-                        }
-                        self.evict_front(max);
-                        return;
-                    }
-                }
-                let mut text = text;
-                let mut dropped = 0;
-                if text.len() > max {
-                    let cut = text.ceil_char_boundary(text.len() - max);
-                    text.drain(..cut);
-                    dropped = cut;
-                }
-                let len = text.len();
-                msg.content["text"] = Value::String(text);
-                self.entries.push_back(KeptEntry { msg, text_bytes: len, dropped });
-                self.total_text += len;
-            }
-            "display_data" | "execute_result" => {
-                if let Some(data) = msg.content.get_mut("data").and_then(Value::as_object_mut) {
-                    for mime in aihist::output::TEXT_MIMES {
-                        if let Some(val) = data.get_mut(mime) && value_text_len(val) > max {
-                            let mut s = aihist::output::text_str(val);
-                            trim_tail_fit(&mut s, max, 0);
-                            *val = Value::String(s);
-                        }
-                    }
-                }
-                let len = msg_text_len(&msg);
-                self.entries.push_back(KeptEntry { msg, text_bytes: len, dropped: 0 });
-                self.total_text += len;
-            }
-            _ => {
-                let len = msg_text_len(&msg);
-                self.entries.push_back(KeptEntry { msg, text_bytes: len, dropped: 0 });
-                self.total_text += len;
-            }
-        }
-        self.evict_front(max);
+impl Outputs {
+    fn push(&mut self, msg: Msg) {
+        self.text += text_len(&msg);
+        if let Some(last) = self.msgs.back_mut() && last.msg_type() == "stream" && msg.msg_type() == "stream" && last.content["name"] == msg.content["name"]
+            && let (Some(Value::String(text)), Some(more)) = (last.content.get_mut("text"), msg.content["text"].as_str()) { text.push_str(more); }
+        else { self.msgs.push_back(msg); }
+        if self.text > TEXT_MAX + TEXT_MAX / 4 { self.trim(TEXT_MAX); }
     }
 
-    fn evict_front(&mut self, max: usize) {
-        while self.total_text > max && self.entries.len() > 1 {
-            let Some(idx) = self.entries.iter().take(self.entries.len() - 1).position(|e| e.text_bytes > 0) else { break; };
-            let removed = self.entries.remove(idx).expect("valid index");
-            self.total_text -= removed.text_bytes;
-            self.evicted_text += removed.text_bytes + removed.dropped;
-        }
-    }
-
-    fn finish(mut self) -> Vec<Msg> {
-        let max = aihist::output::TEXT_MAX;
-        if self.evicted_text > 0 {
-            let extra = self.evicted_text;
-            if let Some(e) = self.entries.iter_mut().find(|e| e.msg.msg_type() == "stream") {
-                e.dropped += extra;
-            } else if let Some(e) = self.entries.iter_mut().find(|e| e.text_bytes > 0) {
-                if let Some(data) = e.msg.content.get_mut("data").and_then(Value::as_object_mut) {
-                    for mime in aihist::output::TEXT_MIMES {
-                        if let Some(val) = data.get_mut(mime) {
-                            let mut s = aihist::output::text_str(val);
-                            trim_tail_fit(&mut s, max, extra);
-                            *val = Value::String(s);
-                            break;
-                        }
-                    }
+    /// Remove the oldest text until at most `max` bytes are left. The last output is only cut if it's a stream, since rendering shortens the others.
+    fn trim(&mut self, max: usize) {
+        while self.text > max && let Some(at) = self.msgs.iter().position(|m| text_len(m) > 0) {
+            let (over, len, last) = (self.text - max, text_len(&self.msgs[at]), at + 1 == self.msgs.len());
+            let cut = match self.msgs[at].content.get_mut("text") {
+                Some(Value::String(s)) if len > over => {
+                    let cut = s.ceil_char_boundary(over);
+                    s.drain(..cut);
+                    cut
                 }
-            }
+                _ if last => return,
+                _ => { self.msgs.remove(at); len }
+            };
+            self.text -= cut;
+            self.dropped += cut;
         }
-        self.entries.into_iter().map(|mut e| {
-            if e.msg.msg_type() == "stream" && (e.dropped > 0 || e.text_bytes > max) {
-                if let Some(Value::String(buf)) = e.msg.content.get_mut("text") { trim_tail_fit(buf, max, e.dropped); }
-            }
-            e.msg
-        }).collect()
     }
 }
 
 /// Shared kernel communication mechanics: single `ChannelState`, bounded client queues, collectors, stdin repair, active execution tracking, kernel_info metadata, activity timestamp, and pump tasks.
 pub struct MuxCore {
-    pub kid: String, pub session: Session, qmax: usize, state: Mutex<ChannelState>, clients: Mutex<Clients>,
+    pub kid: String, pub session: Session, state: Mutex<ChannelState>, clients: Mutex<Clients>,
     pending_stdin: Mutex<HashMap<String, VecDeque<Map<String, Value>>>>, collectors: Mutex<HashMap<String, mpsc::UnboundedSender<Result<Msg, ExecError>>>>,
     active: Mutex<HashMap<String, bool>>, idle_notify: Notify, info: Mutex<Value>, activity: Mutex<f64>, tasks: Mutex<Vec<JoinHandle<()>>>
 }
 
 impl MuxCore {
-    pub fn new(kid: String, qmax: usize, username: &str) -> Arc<Self> {
-        Arc::new(Self { kid, session: Session::new(b"", username), qmax, state: Mutex::new(ChannelState::Initializing(None)),
+    pub fn new(username: &str) -> Arc<Self> {
+        Arc::new(Self { kid: uuid::Uuid::new_v4().to_string(), session: Session::new(b"", username), state: Mutex::new(ChannelState::Initializing(None)),
             clients: Mutex::new(Clients::default()), pending_stdin: Mutex::new(HashMap::new()), collectors: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()), idle_notify: Notify::new(), info: Mutex::new(Value::Null), activity: Mutex::new(now()),
             tasks: Mutex::new(vec![]) })
@@ -306,7 +217,7 @@ impl MuxCore {
         };
         if notify { self.idle_notify.notify_waiters(); }
     }
-    pub fn clear_active(&self) {
+    fn clear_active(&self) {
         self.active.lock().unwrap().clear();
         self.idle_notify.notify_waiters();
     }
@@ -355,8 +266,6 @@ impl MuxCore {
         true
     }
 
-    pub fn channel_state(&self) -> ChannelState { self.state.lock().unwrap().clone() }
-
     /// Live channels for internal or ready use (`Initializing(Some)` or `Ready`).
     pub fn channels(&self) -> Option<Arc<KernelChannels>> {
         match &*self.state.lock().unwrap() {
@@ -374,11 +283,7 @@ impl MuxCore {
     }
 
     pub fn check_admission(&self) -> Result<(), ExecError> { self.ready_channels().map(|_| ()) }
-    pub fn is_dead(&self) -> bool { matches!(*self.state.lock().unwrap(), ChannelState::Dead) }
     pub fn is_channel_lost(&self) -> bool { matches!(*self.state.lock().unwrap(), ChannelState::ChannelLost { .. }) }
-    pub fn channel_lost(&self) -> Option<String> {
-        match &*self.state.lock().unwrap() { ChannelState::ChannelLost { reason } => Some(reason.clone()), _ => None }
-    }
 
     pub fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap();
@@ -443,7 +348,7 @@ impl MuxCore {
 
     /// Register one physical WebSocket connection. When `query_sid` is present, it binds the connection's session immediately (displacing any prior socket using that same session id).
     fn add_client(&self, query_sid: Option<&str>) -> (u64, Arc<ClientQueue>, mpsc::Receiver<Message>) {
-        let (tx, rx) = mpsc::channel(self.qmax);
+        let (tx, rx) = mpsc::channel(QUEUE_MAX);
         let cq = Arc::new(ClientQueue { tx, closed: Notify::new() });
         let mut c = self.clients.lock().unwrap();
         c.next_id += 1;

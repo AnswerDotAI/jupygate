@@ -29,35 +29,40 @@ pub struct ServerOpts {
 
 pub enum Listener { Tcp(std::net::TcpListener, SocketAddr), Unix(std::os::unix::net::UnixListener, PathBuf) }
 
+/// Reads the value after a command-line flag.
+pub type FlagValue<'a> = &'a mut dyn FnMut() -> Result<String, String>;
+
 impl ServerOpts {
     pub fn parse(args: impl IntoIterator<Item = String>, usage: &str) -> Result<Self, String> { Self::parse_with(args, usage, |_, _| Ok(false)) }
 
+    /// Parse a gateway's options. `extra` reads the gateway's own flags, and returns false for one it doesn't know. An error ends with `usage`.
     pub fn parse_with(
-        args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&str, &mut dyn Iterator<Item = String>) -> Result<bool, String>
-    ) -> Result<Self, String> {
-        let root = env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-        let mut o = Self { root, ..Default::default() };
-        let mut args = args.into_iter();
-        while let Some(a) = args.next() {
-            if extra(&a, &mut args)? || o.bootstrap.parse_flag(&a, &mut args, usage)? { continue; }
-            let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{usage}"));
-            match a.as_str() {
-                "--host" => o.host = Some(val()?), "--port" => o.port = Some(val()?.parse().map_err(|_| "--port must be a number".to_string())?),
-                "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()), "--token" => o.token = Some(val()?),
-                "--token-file" => o.token_file = Some(val()?), "--trust-loopback" => o.trust_loopback = true, "--tls" => o.tls = true,
-                "--root" => o.root = val()?.into(),
-                "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds".to_string())?,
-                "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
-                _ => return Err(format!("unknown option {a}\n{usage}"))
+        args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&str, FlagValue<'_>) -> Result<bool, String>) -> Result<Self, String> {
+        let parse = || {
+            let mut o = Self { root: ".".into(), ..Default::default() };
+            let mut args = args.into_iter();
+            while let Some(a) = args.next() {
+                let mut val = || args.next().ok_or_else(|| format!("{a} needs a value"));
+                match a.as_str() {
+                    "--host" => o.host = Some(val()?), "--port" => o.port = Some(val()?.parse().map_err(|_| "--port must be a number")?),
+                    "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()),
+                    "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?), "--trust-loopback" => o.trust_loopback = true,
+                    "--tls" => o.tls = true, "--root" => o.root = val()?.into(),
+                    "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds")?,
+                    "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
+                    _ if extra(&a, &mut val)? || o.bootstrap.parse_flag(&a, &mut val)? => {} _ => return Err(format!("unknown option {a}"))
+                }
             }
-        }
-        if o.token.is_some() && o.token_file.is_some() { return Err(format!("--token and --token-file are mutually exclusive\n{usage}")); }
-        if o.unix_socket.as_deref().is_some_and(|p| p.as_os_str().is_empty()) { return Err(format!("--unix-socket path cannot be empty\n{usage}")); }
-        if o.unix_socket.is_some() && (o.tls || o.port_file.is_some() || o.host.is_some() || o.port.is_some()) {
-            return Err(format!("--unix-socket cannot be combined with --host, --port, --port-file, or --tls\n{usage}"));
-        }
-        o.bootstrap.validate(usage)?;
-        Ok(o)
+            if o.token.is_some() && o.token_file.is_some() { return Err("--token and --token-file are mutually exclusive".into()); }
+            if o.unix_socket.is_some() && (o.tls || o.port_file.is_some() || o.host.is_some() || o.port.is_some()) {
+                return Err("--unix-socket cannot be combined with --host, --port, --port-file, or --tls".into());
+            }
+            if o.bootstrap.myenv && (o.bootstrap.env_dir.is_some() || o.bootstrap.base.is_some()) {
+                return Err("--myenv cannot be combined with --env-dir or --base".into());
+            }
+            Ok(o)
+        };
+        parse().map_err(|e: String| format!("{e}\n{usage}"))
     }
 
     pub fn host(&self) -> &str { self.host.as_deref().unwrap_or("127.0.0.1") }
