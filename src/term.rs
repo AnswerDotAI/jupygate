@@ -66,8 +66,7 @@ impl Terminals {
         });
         let argv = body.argv.as_deref().unwrap_or(&self.argv);
         let cwd = paths::process_cwd(&self.root, body.cwd.as_deref(), None)?;
-        let options =
-            SpawnOptions { cwd: cwd.as_deref().and_then(|p| p.to_str()), env: body.env.as_ref(), appendenv: body.appendenv.as_ref(), rc: body.rc.as_deref() };
+        let options = SpawnOptions { cwd: cwd.as_deref(), env: body.env.as_ref(), appendenv: body.appendenv.as_ref(), rc: body.rc.as_deref() };
         let core = PtyCore::spawn_opts(argv, options, body.rows.unwrap_or(24), body.cols.unwrap_or(80), 1_000_000, true)?;
         let t = TermSession::new(&name, core, path);
         terms.insert(name, t.clone());
