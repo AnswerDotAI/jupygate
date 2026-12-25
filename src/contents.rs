@@ -30,8 +30,8 @@ pub fn decode_bytes(content: &str, format: Option<&str>) -> Result<Vec<u8>, Stri
     }
 }
 
-/// Write via a hidden sibling temp file with optional Unix `mode` (subject to process umask), capture metadata from the open handle, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
-pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<fs::Metadata> {
+/// Write via a hidden sibling temp file with optional Unix `mode` (subject to process umask), run `setup` on the open handle before writing, capture metadata, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
+pub fn atomic_write_with(path: &Path, bytes: &[u8], mode: Option<u32>, setup: impl FnOnce(&fs::File) -> io::Result<()>) -> io::Result<fs::Metadata> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() && !parent.is_dir() { fs::create_dir_all(parent)?; }
@@ -42,8 +42,8 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Re
         opts.write(true).create_new(true);
         if let Some(m) = mode { opts.mode(m); }
         let mut f = opts.open(&tmp)?;
+        setup(&f)?;
         f.write_all(bytes)?;
-        f.flush()?;
         let md = f.metadata()?;
         drop(f);
         fs::rename(&tmp, path)?;
@@ -52,6 +52,9 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Re
     if res.is_err() { let _ = fs::remove_file(&tmp); }
     res
 }
+
+/// Write via a hidden sibling temp file with optional Unix `mode` (subject to process umask), capture metadata from the open handle, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
+pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<fs::Metadata> { atomic_write_with(path, bytes, mode, |_| Ok(())) }
 
 /// Write via a hidden sibling temp file, capture its metadata from the open file handle before rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> { atomic_write_mode(path, bytes, None) }
