@@ -35,7 +35,7 @@ pub struct LaunchInput {
 }
 
 /// Typed per-spawn inputs supplied by the host on initial start and every restart.
-pub struct SpawnContext { pub path: Option<String>, pub self_url: Option<String>, pub secrets: Option<HashMap<String, String>>, pub conn_prefix: &'static str }
+pub struct SpawnContext { pub path: Option<String>, pub secrets: Option<HashMap<String, String>>, pub conn_prefix: &'static str }
 
 /// Resolved kernel launch recipe: fixed at creation and replayed on every restart.
 #[derive(Clone)]
@@ -81,7 +81,7 @@ impl Launch {
         if let Some(secrets) = ctx.secrets.as_ref() { appendenv.extend(secrets.iter().map(|(k, v)| (k.clone(), v.clone()))); }
         if let Some(env) = self.env.as_ref() { appendenv.extend(env.iter().map(|(k, v)| (k.clone(), v.clone()))); }
         appendenv.extend(self.appendenv.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let url = ctx.self_url.as_deref().or_else(|| crate::SELF_URL.get().map(String::as_str));
+        let url = crate::SELF_URL.get().map(String::as_str);
         let extra = [
             ("JUPYGATE_URL", url), ("JUPYGATE_ROOT", root.to_str()), ("JUPYGATE_KERNEL_ID", Some(kid)), ("JUPYGATE_KERNEL_PATH", ctx.path.as_deref()),
             ("JUPYGATE_LAUNCHER", self.launcher.as_deref()),
@@ -192,6 +192,7 @@ async fn watch_lifecycle(lc: Arc<KernelLifecycle>) {
 /// Product-specific attachment owned alongside a `KernelLifecycle` inside `KernelPool`.
 pub trait KernelEntry: Send + Sync + Sized + 'static {
     fn core(&self) -> &Arc<MuxCore>;
+    fn path(&self) -> Option<String> { None }
     fn spawn_context(&self) -> std::io::Result<SpawnContext>;
     fn on_message(self: &Arc<Self>, _ch: &Arc<KernelChannels>, msg: Msg) { self.core().deliver(msg); }
     fn init(self: &Arc<Self>, _ch: Arc<KernelChannels>) -> impl Future<Output = Result<(), String>> + Send { async { Ok(()) } }
@@ -215,6 +216,8 @@ impl<E> ManagedKernel<E> {
     /// Whether the kernel can't cancel running code, so that interrupting it means restarting it
     fn restarts_on_interrupt(&self) -> bool { self.core().supports("interrupt requires restart") }
 }
+
+impl<E: KernelEntry> ManagedKernel<E> { pub async fn model(&self) -> KernelModel { self.lifecycle.model(self.entry.path()).await } }
 
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct KernelModel {
@@ -439,7 +442,7 @@ impl<E: KernelEntry> KernelPool<E> {
             }
             let mut running = core.begin_collector(&mut msg);
             gk.entry.handle_message(running.session_id(), msg).await?;
-            running.collect(|m| matches!(m.msg_type(), "stream" | "display_data" | "execute_result" | "error")).await.map_err(|e| e.to_string())
+            running.collect(Msg::is_output).await.map_err(|e| e.to_string())
         };
         if let Some(output) = cancel.run_until_cancelled(execute).await { return output; }
         if core.is_active_running(&mid) && let Err(e) = self.interrupt(kid).await { eprintln!("MCP interrupt failed for kernel {kid}: {}", e.1); }
@@ -466,12 +469,11 @@ impl KernelMux {
 
 impl KernelEntry for KernelMux {
     fn core(&self) -> &Arc<MuxCore> { &self.core }
-    fn spawn_context(&self) -> std::io::Result<SpawnContext> { Ok(SpawnContext { path: self.path(), self_url: None, secrets: None, conn_prefix: "jupygate" }) }
+    fn path(&self) -> Option<String> { KernelMux::path(self) }
+    fn spawn_context(&self) -> std::io::Result<SpawnContext> { Ok(SpawnContext { path: self.path(), secrets: None, conn_prefix: "jupygate" }) }
 }
 
 pub type GatewayKernel = ManagedKernel<KernelMux>;
-
-impl GatewayKernel { pub async fn model(&self) -> KernelModel { self.lifecycle.model(self.entry.path()).await } }
 
 /// All live standalone kernels, keyed solely by kernel ID. Path-based reuse belongs in `/api/sessions`.
 pub type Kernels = KernelPool<KernelMux>;

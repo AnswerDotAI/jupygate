@@ -5,14 +5,13 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fmt::Write as _, fs, io, io::Write, process, time::SystemTime, time::UNIX_EPOCH};
+use std::{env, fmt::Write as _, fs, io, process, time::SystemTime, time::UNIX_EPOCH};
 use tokio::time;
-use uuid::Uuid;
 
 use crate::api::err;
 use crate::bootstrap::{self, BootstrapOpts, EnvSpec};
@@ -73,7 +72,11 @@ impl ServerOpts {
         if let Some(p) = &self.unix_socket { let (listener, path) = bind_unix(p)?; return Ok((Listener::Unix(listener, path.clone()), uds_url(&path))); }
         let (listener, addr) = bind_listener(self.host(), self.port.unwrap_or(8787))?;
         if let Some(pf) = &self.port_file { write_port_file(pf, addr.port())?; }
-        Ok((Listener::Tcp(listener, addr), format!("{}://127.0.0.1:{}", if self.tls { "https" } else { "http" }, addr.port())))
+        let ip = match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip
+        };
+        Ok((Listener::Tcp(listener, addr), format!("{}://{}", if self.tls { "https" } else { "http" }, SocketAddr::new(ip, addr.port()))))
     }
 }
 
@@ -83,7 +86,7 @@ pub fn cli_args(meta: &ServiceMeta, spec: &EnvSpec, validate: impl Fn(&[String])
     let program = args.next().expect("argv[0]");
     let mut args = args.peekable();
     let res = match args.peek().map(String::as_str) {
-        Some("service") => { args.next(); service::run(meta, spec, &program, &args.collect::<Vec<_>>(), |a| validate(&a)) }
+        Some("service") => { args.next(); service::run(meta, spec, &program, &args.collect::<Vec<_>>(), validate) }
         Some("setup") => { args.next(); bootstrap::run_setup(spec, &args.collect::<Vec<_>>()) } _ => return args.collect()
     };
     match res {
@@ -108,7 +111,7 @@ pub fn spawn_cull<S: Clone + Send + 'static, Fut: Future<Output = ()> + Send + '
 /// Wait for the shutdown signal, then cancel any in-flight MCP requests before draining the server.
 pub async fn shutdown_with_mcp(exit_with_parent: bool, mcp: Arc<Mcp>) {
     shutdown_signal(exit_with_parent).await;
-    mcp.cancel_all().await;
+    mcp.cancel_all();
 }
 
 pub fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs_f64() }
@@ -219,20 +222,7 @@ pub fn bind_unix(path: &Path) -> io::Result<(std::os::unix::net::UnixListener, P
 }
 
 /// Atomically write the bound TCP port (`"{port}\n"`) to `path` via sibling temp file + rename.
-pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("port");
-    let tmp = parent.join(format!(".{name}.{}.{}.tmp", process::id(), Uuid::new_v4().simple()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        writeln!(f, "{port}")?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if write_res.is_err() { let _ = fs::remove_file(&tmp); }
-    write_res
-}
+pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> { crate::contents::atomic_write(path, format!("{port}\n").as_bytes()).map(|_| ()) }
 
 /// Serve `router` on an already-bound listener (with optional self-signed TLS) until `signal` resolves, with a bounded graceful drain on both plain HTTP and TLS so child cleanup always runs.
 pub async fn serve_router(listener: Listener, tls: bool, host: &str, router: Router, signal: impl Future<Output = ()> + Send + 'static) {

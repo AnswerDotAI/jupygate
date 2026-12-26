@@ -10,6 +10,7 @@ async def test_contents_sessions_edges_and_dir_cwd(gateway, files_root, kernels_
     # Security and conflict edges owned by jupygate.
     assert httpx.put(f'{gateway}/api/contents/work', json=dict(type='file', format='text', content='x'), timeout=10).status_code == 409
     assert httpx.post(f'{gateway}/api/contents/work', json=dict(copy_from='work'), timeout=10).status_code == 400
+    assert httpx.post(f'{gateway}/api/contents/work', json=dict(copy_from=''), timeout=10).status_code == 400
     assert httpx.post(f'{gateway}/api/contents/work', json=dict(type='file', ext='/../../escape.txt'), timeout=10).status_code == 400
     assert httpx.post(f'{gateway}/api/contents/work', json=dict(type='file', ext='..'), timeout=10).status_code == 400
     assert httpx.post(f'{gateway}/api/contents/work', json=dict(type='file', ext='a/b.txt'), timeout=10).status_code == 400

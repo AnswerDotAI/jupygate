@@ -8,7 +8,7 @@ use std::path::Path;
 #[test]
 fn builds_native_service_definitions() {
     let config = Config { workdir: "/Users/a/x mojo".into(), env_file: Some("/Users/a/.secrets".into()),
-        token_file: Some("/Users/a/.config/jupygate/token".into()),
+        token_file: Some("/Users/a/.config/jupygate/token".into()), xdg_data_home: None,
         server: ["--host", "0.0.0.0", "--trust-loopback", "--tls", "--root", "/Users/a/My Git"].map(String::from).to_vec() };
     let cmd = server_command(Path::new("/venv/bin/jupygate"), &config);
     assert_eq!(cmd[0..2], ["/bin/bash", "-lc"]);
@@ -49,6 +49,9 @@ fn builds_native_service_definitions() {
     assert!(vunit.contains(&format!("Environment=\"VIRTUAL_ENV={}\"", venv.display())));
     let _ = fs::remove_dir_all(&venv);
 
-    let config = Config { env_file: None, ..config };
+    let config = Config { env_file: None, xdg_data_home: Some("/data/xdg".into()), ..config };
     assert_eq!(server_command(Path::new("/venv/bin/jupygate"), &config)[1..], config.server);
+    assert!(systemd_unit(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &config).contains("Environment=\"XDG_DATA_HOME=/data/xdg\""));
+    let rel_xdg = Config { xdg_data_home: Some("relative/xdg".into()), ..config };
+    assert!(!systemd_unit(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &rel_xdg).contains("XDG_DATA_HOME="));
 }

@@ -14,7 +14,9 @@ pub const JUPYGATE: EnvSpec = EnvSpec { name: "jupygate", env_dir_var: "JUPYGATE
     packages: &["pip", "ipymini", "fastcore", "pyskills", "aidialog", "exhash", "rgapi", "fastgit", "ptymini"], min_python: (3, 12) };
 
 impl EnvSpec {
-    fn data_dir(&self) -> Option<PathBuf> { env_path("XDG_DATA_HOME").or_else(|| env_path("HOME").map(|h| h.join(".local/share"))).map(|d| d.join(self.name)) }
+    fn data_dir(&self) -> Option<PathBuf> {
+        env_path("XDG_DATA_HOME").filter(|p| p.is_absolute()).or_else(|| env_path("HOME").map(|h| h.join(".local/share"))).map(|d| d.join(self.name))
+    }
 
     fn python(&self) -> String { format!(">={}.{}", self.min_python.0, self.min_python.1) }
     fn owner(&self) -> String { format!("# managed by {}\n", self.name) }
@@ -42,7 +44,7 @@ impl BootstrapOpts {
     }
 }
 
-fn env_path(k: &str) -> Option<PathBuf> { env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from) }
+pub(crate) fn env_path(k: &str) -> Option<PathBuf> { env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from) }
 
 pub(crate) fn venv_prefix(binary: &Path) -> Option<PathBuf> {
     let prefix = binary.parent()?.parent()?;

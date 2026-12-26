@@ -103,22 +103,35 @@ async fn get_session(State(app): State<AppState>, Path(sid): Path<String>) -> Re
 }
 
 async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Body(b): Body<SessionBody>) -> Reply<Json<SessionModel>> {
-    let current = app.sessions.by_id.read().await.get(&sid).cloned().ok_or_else(no_session)?;
     let path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| check_path(&app, &p)).transpose()?;
+    let check_conflict = |sessions: &HashMap<String, SessionRecord>| match &path {
+        Some(p) if sessions.values().any(|r| r.id != sid && r.path == *p) => Err(fail(StatusCode::CONFLICT, format!("session already exists for {p:?}"))),
+        _ => Ok(()),
+    };
+    let current = {
+        let sessions = app.sessions.by_id.read().await;
+        let current = sessions.get(&sid).cloned().ok_or_else(no_session)?;
+        check_conflict(&sessions)?;
+        current
+    };
     let KernelSpecRef { id, name } = b.kernel.unwrap_or_default();
     let (id, name) = (id.filter(|s| !s.is_empty()), name.filter(|s| !s.is_empty()));
     if let Some(id) = &id && app.kernels.get(id).await.is_none() { return Err(bad_request(format!("No such kernel: {id}"))); }
-    let kid = if id.is_none() && name.is_some() { Some(start_kernel_for(&app, name, path.as_deref().unwrap_or(&current.path)).await?.id) } else { id };
-    let mut sessions = app.sessions.by_id.write().await;
-    if let Some(p) = &path && sessions.values().any(|r| r.id != sid && r.path == *p) {
-        return Err(fail(StatusCode::CONFLICT, format!("session already exists for {p:?}")));
-    }
-    let rec = sessions.get_mut(&sid).ok_or_else(no_session)?;
-    if let Some(path) = path { rec.path = path; }
-    if let Some(name) = b.name { rec.name = name; }
-    if let Some(type_) = b.type_ { rec.type_ = type_; }
-    let replaced = kid.map(|kid| std::mem::replace(&mut rec.kernel_id, kid)).filter(|old| !sessions.values().any(|r| r.kernel_id == *old));
-    drop(sessions);
+    let spawned = if id.is_none() && name.is_some() { Some(start_kernel_for(&app, name, path.as_deref().unwrap_or(&current.path)).await?.id) } else { None };
+    let kid = spawned.clone().or(id);
+    let outcome = {
+        let mut sessions = app.sessions.by_id.write().await;
+        if let Err(e) = check_conflict(&sessions) { Err(e) }
+        else if let Some(rec) = sessions.get_mut(&sid) {
+            if let Some(path) = path { rec.path = path; }
+            if let Some(name) = b.name { rec.name = name; }
+            if let Some(type_) = b.type_ { rec.type_ = type_; }
+            Ok(kid.map(|kid| std::mem::replace(&mut rec.kernel_id, kid)).filter(|old| !sessions.values().any(|r| r.kernel_id == *old)))
+        } else { Err(no_session()) }
+    };
+    let replaced = match outcome {
+        Ok(replaced) => replaced, Err(e) => { if let Some(new_kid) = spawned { app.delete_kernel(&new_kid).await; } return Err(e); }
+    };
     if let Some(kid) = replaced { app.delete_kernel(&kid).await; }
     get_session(State(app), Path(sid)).await
 }
