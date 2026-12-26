@@ -52,12 +52,12 @@ pub struct AppState {
 impl AppState {
     pub(crate) async fn kernel_model(&self, kid: &str) -> Option<KernelModel> {
         let mut m = self.kernels.get(kid).await?.model().await;
-        self.mcp.add_connections([&mut m]).await;
+        self.mcp.add_connections([&mut m]);
         Some(m)
     }
 
     async fn forget_kernel(&self, kid: &str) {
-        self.mcp.clear_kernel(kid).await;
+        self.mcp.clear_kernel(kid);
         self.sessions.remove_by_kernel(kid).await;
     }
 }
@@ -66,13 +66,6 @@ impl McpBackend for AppState {
     type Entry = gateway::KernelMux;
     fn mcp(&self) -> &Mcp { &self.mcp }
     fn pool(&self) -> &Arc<Kernels> { &self.kernels }
-
-    async fn kernel_models(&self) -> Vec<KernelModel> {
-        let mut ms = vec![];
-        for gk in self.kernels.list().await { ms.push(gk.model().await); }
-        self.mcp.add_connections(&mut ms).await;
-        ms
-    }
 
     async fn create_kernel(&self, input: LaunchInput) -> Reply<KernelModel> { self.kernels.launch(input, None).await }
 
@@ -93,7 +86,7 @@ struct Status { version: &'static str, cwd: String }
 
 async fn status(State(app): State<AppState>) -> Json<Status> { Json(Status { version: env!("CARGO_PKG_VERSION"), cwd: app.root.display().to_string() }) }
 
-async fn list_kernels(State(app): State<AppState>) -> Json<Vec<KernelModel>> { Json(app.kernel_models().await) }
+async fn list_kernels(State(app): State<AppState>) -> Json<Vec<KernelModel>> { Json(app.mcp.kernel_models(&app.kernels).await) }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct CreateKernelBody {

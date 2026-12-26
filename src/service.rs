@@ -1,7 +1,6 @@
 //! Install and control the gateway as a launchd (macOS) or systemd (Linux) user service.
 
 #[cfg(target_os = "macos")] use plist::{Dictionary, Value};
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +28,9 @@ fn usage(meta: &ServiceMeta) -> String {
 enum Manager { #[cfg(target_os = "macos")] Launchd, Systemd }
 
 /// What `install` writes: the service's working directory and environment file, and the server's arguments.
-pub struct Config { pub workdir: PathBuf, pub env_file: Option<PathBuf>, pub token_file: Option<PathBuf>, pub server: Vec<String> }
+pub struct Config {
+    pub workdir: PathBuf, pub env_file: Option<PathBuf>, pub token_file: Option<PathBuf>, pub xdg_data_home: Option<PathBuf>, pub server: Vec<String>
+}
 
 fn manager(meta: &ServiceMeta) -> Result<Manager> {
     #[cfg(target_os = "macos")]
@@ -40,7 +41,7 @@ fn manager(meta: &ServiceMeta) -> Result<Manager> {
     { Err(format!("{} service requires launchd or systemd", meta.bin)) }
 }
 
-fn home() -> Result<PathBuf> { env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "HOME is not set".into()) }
+fn home() -> Result<PathBuf> { crate::bootstrap::env_path("HOME").ok_or_else(|| "HOME is not set".into()) }
 
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> { std::path::absolute(path).map_err(|e| format!("cannot resolve path: {e}")) }
 
@@ -50,19 +51,21 @@ fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> 
     else { Err(format!("{name} not found: {}", path.display())) }
 }
 
-/// Resolve paths before the service changes its working directory.
-fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<Config> {
+/// Resolve paths before the service changes its working directory. Returns `None` on `--help`/`-h`.
+fn parse_install(
+    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<Option<Config>> {
     let (mut workdir, mut root, mut env_file, mut token_file, mut server) = (".".to_string(), ".".to_string(), None, None, vec![]);
     let mut opts = crate::bootstrap::BootstrapOpts::default();
     let mut args = args.iter().cloned();
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{}", usage(meta)));
         match a.as_str() {
+            "--help" | "-h" => return Ok(None),
             "--workdir" => workdir = val()?,
             "--root" => root = val()?,
             "--env-file" => env_file = Some(existing(&val()?, "environment file", Path::is_file)?),
             "--token-file" => token_file = Some(absolute(val()?)?),
-            "--unix-socket" => {
+            "--unix-socket" | "--port-file" => {
                 let p = absolute(val()?)?;
                 server.extend([a, p.display().to_string()]);
             }
@@ -75,8 +78,9 @@ fn parse_install(meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[S
     else { opts.env_dir = opts.explicit_dir(spec); }
     if let Some(p) = &opts.env_dir { server.extend(["--env-dir".into(), absolute(p)?.display().to_string()]); }
     if let Some(p) = &opts.base { server.extend(["--base".into(), p.display().to_string()]); }
-    validate(server.clone())?;
-    Ok(Config { workdir: existing(&workdir, "working directory", Path::is_dir)?, env_file, token_file, server })
+    validate(&server)?;
+    let xdg_data_home = crate::bootstrap::env_path("XDG_DATA_HOME");
+    Ok(Some(Config { workdir: existing(&workdir, "working directory", Path::is_dir)?, env_file, token_file, xdg_data_home, server }))
 }
 
 fn ensure_token(path: &Path) -> Result<()> {
@@ -106,10 +110,10 @@ pub fn server_command(binary: &Path, config: &Config) -> Vec<String> {
 const SYSTEMD_SYS_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Keep the installer's data directory as a default, not an explicit --env-dir overriding the service's environment file.
-fn service_env(binary: &Path, system: &str) -> Vec<(&'static str, String)> {
+fn service_env(binary: &Path, config: &Config, system: &str) -> Vec<(&'static str, String)> {
     let mut vars = vec![("PATH", format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()))];
     if let Some(venv) = crate::bootstrap::venv_prefix(binary) { vars.push(("VIRTUAL_ENV", venv.display().to_string())); }
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") && !xdg.is_empty() { vars.push(("XDG_DATA_HOME", xdg)); }
+    if let Some(xdg) = config.xdg_data_home.as_deref().filter(|p| p.is_absolute()) { vars.push(("XDG_DATA_HOME", xdg.display().to_string())); }
     vars
 }
 
@@ -118,7 +122,7 @@ pub fn launchd_plist(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: 
     let mut keep_alive = Dictionary::new();
     keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
     let mut envs = Dictionary::new();
-    for (k, v) in service_env(binary, LAUNCHD_SYS_PATH) { envs.insert(k.into(), Value::String(v)); }
+    for (k, v) in service_env(binary, config, LAUNCHD_SYS_PATH) { envs.insert(k.into(), Value::String(v)); }
     let mut dict = Dictionary::new();
     dict.insert("Label".into(), Value::String(meta.label.into()));
     dict.insert("ProgramArguments".into(), Value::Array(cmd.iter().cloned().map(Value::String).collect()));
@@ -142,8 +146,8 @@ fn systemd_path(path: &Path) -> String {
 }
 
 pub fn systemd_unit(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: &Config) -> String {
-    let envs = service_env(binary, SYSTEMD_SYS_PATH).into_iter().map(|(k, v)| format!("Environment={}", systemd_quote(&format!("{k}={v}")))).collect::<Vec<_>>()
-        .join("\n");
+    let envs = service_env(binary, config, SYSTEMD_SYS_PATH).into_iter().map(|(k, v)| format!("Environment={}", systemd_quote(&format!("{k}={v}"))))
+        .collect::<Vec<_>>().join("\n");
     format!(
         "[Unit]\nDescription={}\n\n[Service]\nExecStart={}\nWorkingDirectory={}\n{}\nRestart=on-failure\nKillSignal=SIGINT\nKillMode=mixed\n\n[Install]\nWantedBy=default.target\n",
         meta.description, cmd.iter().map(|s| systemd_quote(s)).collect::<Vec<_>>().join(" "), systemd_path(&config.workdir), envs
@@ -196,10 +200,10 @@ fn systemctl(args: &[&str], check: bool) -> Result<i32> {
 }
 
 fn install(
-    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
+    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
+    let Some(config) = parse_install(meta, spec, args, validate)? else { println!("{}", usage(meta)); return Ok(0); };
     let manager = manager(meta)?;
     let home = home()?;
-    let config = parse_install(meta, spec, args, validate)?;
     if let Some(path) = &config.token_file { ensure_token(path)?; }
     let binary = kernmini::resolve_program(Path::new(program)).ok_or_else(|| format!("{} executable not found on PATH: {program}", meta.bin))?;
     let cmd = server_command(&binary, &config);
@@ -252,10 +256,11 @@ fn control(meta: &ServiceMeta, action: &str) -> Result<i32> {
 }
 
 pub fn run(
-    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(Vec<String>) -> Result<()>) -> Result<i32> {
+    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
     let Some(action) = args.first().map(String::as_str) else { return Err(usage(meta)) };
     match action {
-        "install" => install(meta, spec, program, &args[1..], validate), "uninstall" if args.len() == 1 => uninstall(meta),
-        "start" | "stop" | "restart" | "status" if args.len() == 1 => control(meta, action), _ => Err(usage(meta))
+        "--help" | "-h" => { println!("{}", usage(meta)); Ok(0) } "install" => install(meta, spec, program, &args[1..], validate),
+        "uninstall" if args.len() == 1 => uninstall(meta), "start" | "stop" | "restart" | "status" if args.len() == 1 => control(meta, action),
+        _ => Err(usage(meta))
     }
 }

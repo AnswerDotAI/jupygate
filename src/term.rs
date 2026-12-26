@@ -183,22 +183,25 @@ fn decode_utf8(carry: &mut Vec<u8>, chunk: &[u8], flush: bool) -> String {
     out
 }
 
+struct AttachedGuard<'a>(&'a TermSession);
+impl Drop for AttachedGuard<'_> { fn drop(&mut self) { self.0.attached.fetch_sub(1, Ordering::Relaxed); } }
+
 pub async fn client_session(socket: WebSocket, t: Arc<TermSession>) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, mut stream) = socket.split();
     let text = |v: Value| Message::Text(v.to_string().into());
     if sink.send(text(json!(["setup", {"name": t.name}]))).await.is_err() { return; }
     t.attached.fetch_add(1, Ordering::Relaxed);
-    let pt = t.clone();
-    let pump = tokio::spawn(async move {
-        let mut rx = pt.subscribe();
-        let mut off = pt.core.start();
+    let _attached = AttachedGuard(&t);
+    let pump = async {
+        let mut rx = t.subscribe();
+        let mut off = t.core.start();
         let mut carry = Vec::new();
         loop {
             rx.mark_unchanged();
             // Read `alive` before the ring: the reader marks the core dead only after its last append
-            let alive = pt.core.alive();
-            let (data, new_off, dropped) = pt.core.read_from(off, None);
+            let alive = t.core.alive();
+            let (data, new_off, dropped) = t.core.read_from(off, None);
             off = new_off;
             if dropped > 0 {
                 let tail = decode_utf8(&mut carry, &[], true);
@@ -211,32 +214,34 @@ pub async fn client_session(socket: WebSocket, t: Arc<TermSession>) {
             } else if !alive {
                 let tail = decode_utf8(&mut carry, &[], true);
                 if !tail.is_empty() { let _ = sink.send(text(json!(["stdout", tail]))).await; }
-                let _ = sink.send(text(json!(["disconnect", 1, pt.core.exit_code()]))).await;
+                let _ = sink.send(text(json!(["disconnect", 1, t.core.exit_code()]))).await;
                 let _ = sink.send(Message::Close(None)).await;
                 return;
             } else { let _ = rx.changed().await; }
         }
-    });
-    while let Some(Ok(m)) = stream.next().await {
-        match m {
-            Message::Text(s) => {
-                let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&s) else { continue; };
-                match a.first().and_then(Value::as_str) {
-                    Some("stdin") => { if let Some(d) = a.get(1).and_then(Value::as_str) { let _ = t.core.write(d.as_bytes()); } }
-                    Some("set_size") => {
-                        if let (Some(r), Some(co)) = (a.get(1).and_then(Value::as_u64), a.get(2).and_then(Value::as_u64)) {
-                            let _ = t.core.resize(r as u16, co as u16);
+    };
+    let reader = async {
+        while let Some(Ok(m)) = stream.next().await {
+            match m {
+                Message::Text(s) => {
+                    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&s) else { continue; };
+                    match a.first().and_then(Value::as_str) {
+                        Some("stdin") => { if let Some(d) = a.get(1).and_then(Value::as_str) { let _ = t.core.write(d.as_bytes()); } }
+                        Some("set_size") => {
+                            if let (Some(Ok(r)), Some(Ok(co))) =
+                                (a.get(1).and_then(Value::as_u64).map(u16::try_from), a.get(2).and_then(Value::as_u64).map(u16::try_from)) {
+                                    let _ = t.core.resize(r, co);
+                                }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Message::Close(_) => break,
+                _ => {}
             }
-            Message::Close(_) => break,
-            _ => {}
         }
-    }
-    pump.abort();
-    t.attached.fetch_sub(1, Ordering::Relaxed);
+    };
+    tokio::select! { _ = pump => {}, _ = reader => {} }
 }
 
 crate::routes! {

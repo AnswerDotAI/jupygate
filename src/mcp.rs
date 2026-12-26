@@ -8,13 +8,12 @@ use std::collections::HashMap;
 use std::env;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::api::{Body, Reply};
-use crate::gateway::{KernelEntry, KernelModel, KernelPool, LaunchInput};
+use crate::gateway::{KernelEntry, KernelModel, KernelPool, LaunchInput, ManagedKernel};
 use crate::kernelspec;
 use crate::server::origin_ok;
 use crate::session::{Msg, iopub};
@@ -51,7 +50,6 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
     type Entry: KernelEntry;
     fn mcp(&self) -> &Mcp;
     fn pool(&self) -> &Arc<KernelPool<Self::Entry>>;
-    fn kernel_models(&self) -> impl Future<Output = Vec<KernelModel>> + Send;
     fn create_kernel(&self, input: LaunchInput) -> impl Future<Output = Reply<KernelModel>> + Send;
     /// Delete a kernel, and forget it in every MCP session.
     fn delete_kernel(&self, kid: &str) -> impl Future<Output = bool> + Send;
@@ -72,7 +70,10 @@ struct McpSession {
 struct Defaults { cwd: Option<String>, env: Option<HashMap<String, String>>, startup: Option<String>, quiet: bool, cull_idle: Option<f64> }
 
 /// MCP transport sessions. The current-kernel pointer lives here, never in model-visible tool arguments.
-pub struct Mcp { sessions: RwLock<HashMap<String, McpSession>>, server_name: &'static str, server_version: &'static str }
+pub struct Mcp { sessions: Mutex<HashMap<String, McpSession>>, server_name: &'static str, server_version: &'static str }
+
+struct InflightGuard<'a> { mcp: &'a Mcp, sid: &'a str, request: String }
+impl Drop for InflightGuard<'_> { fn drop(&mut self) { self.mcp.session(self.sid, |s| s.inflight.remove(&self.request)); } }
 
 impl Default for Mcp { fn default() -> Self { Self::new("jupygate", env!("CARGO_PKG_VERSION")) } }
 fn rpc_result(id: Value, result: Value) -> Value { json!({"jsonrpc": "2.0", "id": id, "result": result}) }
@@ -148,8 +149,9 @@ fn started_result(reply: String, startup: Vec<Value>) -> Value {
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> { headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) }
 
-async fn resolve_kernel<B: McpBackend>(backend: &B, selector: &str) -> Result<KernelModel, String> {
-    let mut found: Vec<_> = backend.kernel_models().await.into_iter().filter(|m| m.id.starts_with(selector)).collect();
+async fn resolve_kernel<B: McpBackend>(backend: &B, selector: &str) -> Result<Arc<ManagedKernel<B::Entry>>, String> {
+    if selector.is_empty() { return Err("kernel selector must not be empty".into()); }
+    let mut found: Vec<_> = backend.pool().list().await.into_iter().filter(|gk| gk.kid().starts_with(selector)).collect();
     match found.len() {
         0 => Err(format!("no kernel matching {selector:?}")), 1 => Ok(found.remove(0)), _ => Err(format!("kernel selector {selector:?} is ambiguous"))
     }
@@ -170,16 +172,24 @@ async fn run_startup<B: McpBackend>(backend: &B, m: &KernelModel, d: &Defaults, 
 const NO_CURRENT: &str = "no current kernel: call create or use_kernel first";
 
 impl Mcp {
-    pub fn new(server_name: &'static str, server_version: &'static str) -> Self { Self { sessions: RwLock::new(HashMap::new()), server_name, server_version } }
+    pub fn new(server_name: &'static str, server_version: &'static str) -> Self { Self { sessions: Mutex::new(HashMap::new()), server_name, server_version } }
 
     /// Count each session as a connection to its current kernel.
-    pub async fn add_connections<'a>(&self, models: impl IntoIterator<Item = &'a mut KernelModel>) {
-        let sessions = self.sessions.read().await;
+    pub fn add_connections<'a>(&self, models: impl IntoIterator<Item = &'a mut KernelModel>) {
+        let sessions = self.sessions.lock().unwrap();
         for m in models { m.connections += sessions.values().filter(|s| s.current.as_ref() == Some(&m.id)).count(); }
     }
 
-    async fn initialize_session(&self, known: Option<&str>, protocol: &'static str, defaults: Defaults) -> String {
-        let mut sessions = self.sessions.write().await;
+    /// Build base `KernelModel`s for every kernel in `pool`, including MCP session connections.
+    pub async fn kernel_models<E: KernelEntry>(&self, pool: &KernelPool<E>) -> Vec<KernelModel> {
+        let mut ms = Vec::new();
+        for gk in pool.list().await { ms.push(gk.model().await); }
+        self.add_connections(&mut ms);
+        ms
+    }
+
+    fn initialize_session(&self, known: Option<&str>, protocol: &'static str, defaults: Defaults) -> String {
+        let mut sessions = self.sessions.lock().unwrap();
         let sid = known.filter(|sid| sessions.contains_key(*sid)).map_or_else(|| Uuid::new_v4().simple().to_string(), String::from);
         let session = sessions.entry(sid.clone()).or_default();
         (session.protocol, session.defaults) = (protocol, defaults);
@@ -187,13 +197,13 @@ impl Mcp {
     }
 
     /// Read or change session `sid`. None if there's no such session.
-    async fn session<T>(&self, sid: &str, f: impl FnOnce(&mut McpSession) -> T) -> Option<T> { self.sessions.write().await.get_mut(sid).map(f) }
+    fn session<T>(&self, sid: &str, f: impl FnOnce(&mut McpSession) -> T) -> Option<T> { self.sessions.lock().unwrap().get_mut(sid).map(f) }
 
     /// Cancel every MCP request so gateway shutdown drains immediately.
-    pub async fn cancel_all(&self) { for s in self.sessions.read().await.values() { s.cancel.cancel(); } }
+    pub fn cancel_all(&self) { for s in self.sessions.lock().unwrap().values() { s.cancel.cancel(); } }
 
-    pub async fn clear_kernel(&self, kid: &str) {
-        for s in self.sessions.write().await.values_mut() {
+    pub fn clear_kernel(&self, kid: &str) {
+        for s in self.sessions.lock().unwrap().values_mut() {
             if s.current.as_deref() == Some(kid) { s.current = None; }
             s.made.remove(kid);
         }
@@ -201,15 +211,16 @@ impl Mcp {
 
     /// The session's current kernel, if it still exists
     async fn current<B: McpBackend>(&self, backend: &B, sid: &str) -> Option<String> {
-        let kid = self.session(sid, |s| s.current.clone()).await.flatten()?;
-        if backend.pool().get(&kid).await.is_none() { self.clear_kernel(&kid).await; return None; }
+        let kid = self.session(sid, |s| s.current.clone()).flatten()?;
+        if backend.pool().get(&kid).await.is_none() { self.clear_kernel(&kid); return None; }
         Some(kid)
     }
 
     /// The kernel that a tool's optional `kernel` argument selects, or else the session's current one
     async fn target<B: McpBackend>(&self, backend: &B, sid: &str, args: &Map<String, Value>) -> Result<String, String> {
         match arg(args, "kernel")? {
-            Some(selector) => resolve_kernel(backend, selector).await.map(|m| m.id), None => self.current(backend, sid).await.ok_or_else(|| NO_CURRENT.into())
+            Some(selector) => resolve_kernel(backend, selector).await.map(|gk| gk.kid().to_string()),
+            None => self.current(backend, sid).await.ok_or_else(|| NO_CURRENT.into()),
         }
     }
 
@@ -217,7 +228,7 @@ impl Mcp {
     async fn open<B: McpBackend>(&self, backend: &B, sid: &str, args: &Map<String, Value>, cancel: &CancellationToken) -> Result<Value, String> {
         let kernel = required_arg(args, "kernel")?;
         let autoclose = bool_arg(args, "autoclose")?.unwrap_or(true);
-        let d = self.session(sid, |s| s.defaults.clone()).await.unwrap_or_default();
+        let d = self.session(sid, |s| s.defaults.clone()).unwrap_or_default();
         let cwd = arg(args, "cwd")?.filter(|c| !c.is_empty()).map(String::from).or_else(|| d.cwd.clone());
         let input = LaunchInput { name: Some(kernel.into()), cwd, appendenv: merge_caller_env(d.env.as_ref()),
             cull_idle: autoclose.then_some(d.cull_idle).flatten(), launcher: Some("mcp".into()), ..Default::default() };
@@ -229,7 +240,7 @@ impl Mcp {
         let selected = self.session(sid, |s| {
             s.made.insert(m.id.clone(), autoclose);
             s.current = Some(m.id.clone());
-        }).await;
+        });
         if selected.is_none() { if autoclose { backend.delete_kernel(&m.id).await; } return Err("MCP session ended".into()); }
         Ok(started_result(kernel_reply("created", &m), startup))
     }
@@ -239,7 +250,7 @@ impl Mcp {
         match name {
             "list_kernels" => {
                 let current = self.current(backend, sid).await;
-                let mut ms = backend.kernel_models().await;
+                let mut ms = self.kernel_models(backend.pool()).await;
                 ms.sort_by(|a, b| a.id.cmp(&b.id));
                 let is_current = |m: &&KernelModel| current.as_ref() == Some(&m.id);
                 let lines = ms.iter().map(|m| {
@@ -253,9 +264,9 @@ impl Mcp {
             }
             "create" => self.open(backend, sid, args, cancel).await,
             "use_kernel" => {
-                let m = resolve_kernel(backend, required_arg(args, "kernel")?).await?;
+                let m = resolve_kernel(backend, required_arg(args, "kernel")?).await?.model().await;
                 if matches!(m.execution_state.as_str(), "dead" | "restarting") { return Err(format!("kernel {} is {}", m.id, m.execution_state)); }
-                self.session(sid, |s| s.current = Some(m.id.clone())).await;
+                self.session(sid, |s| s.current = Some(m.id.clone()));
                 Ok(text_result(kernel_reply("current", &m)))
             }
             "exec" => {
@@ -273,7 +284,7 @@ impl Mcp {
             }
             "restart" => {
                 let kid = self.target(backend, sid, args).await?;
-                let defaults = self.session(sid, |s| s.made.contains_key(&kid).then(|| s.defaults.clone())).await.flatten();
+                let defaults = self.session(sid, |s| s.made.contains_key(&kid).then(|| s.defaults.clone())).flatten();
                 let m = backend.restart_kernel(&kid).await.map_err(|e| e.1)?;
                 let startup = match defaults { Some(d) => run_startup(backend, &m, &d, cancel).await?, None => vec![] };
                 Ok(started_result(format!("restarted kernel {kid}"), startup))
@@ -300,7 +311,7 @@ impl Mcp {
                 return refuse(StatusCode::OK, id, -32602, "cull_idle must be a non-negative number of seconds");
             }
             let protocol = PROTOCOLS.into_iter().find(|p| params["protocolVersion"] == *p).unwrap_or(PROTOCOLS[0]);
-            let sid = self.initialize_session(sid, protocol, defaults).await;
+            let sid = self.initialize_session(sid, protocol, defaults);
             let result = json!({
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {}},
@@ -311,13 +322,13 @@ impl Mcp {
             return ([("mcp-session-id", sid)], Json(rpc_result(id, result))).into_response();
         }
         let Some(sid) = sid else { return refuse(StatusCode::BAD_REQUEST, id, -32000, "missing Mcp-Session-Id"); };
-        let Some(protocol) = self.session(sid, |s| s.protocol).await else { return refuse(StatusCode::NOT_FOUND, id, -32000, "unknown Mcp-Session-Id"); };
+        let Some(protocol) = self.session(sid, |s| s.protocol) else { return refuse(StatusCode::NOT_FOUND, id, -32000, "unknown Mcp-Session-Id"); };
         if header(&headers, "mcp-protocol-version").is_some_and(|sent| sent != protocol) {
             return refuse(StatusCode::BAD_REQUEST, id, -32000, &format!("expected MCP-Protocol-Version {protocol}"));
         }
         if method == "notifications/cancelled" {
             let request = params["requestId"].to_string();
-            if self.session(sid, |s| s.inflight.get(&request).map(CancellationToken::cancel)).await.flatten().is_some() {
+            if self.session(sid, |s| s.inflight.get(&request).map(CancellationToken::cancel)).flatten().is_some() {
                 eprintln!("MCP session {sid} cancelling request {request}");
             }
         }
@@ -327,14 +338,14 @@ impl Mcp {
             "tools/list" => rpc_result(id, json!({"tools": tools(&kernelspec::names().await)})),
             "tools/call" => {
                 let request = id.to_string();
-                let cancel = self.session(sid, |s| {
+                let Some(cancel) = self.session(sid, |s| {
                     let token = s.cancel.child_token();
                     s.inflight.insert(request.clone(), token.clone());
                     token
-                }).await.unwrap_or_default();
+                }) else { return refuse(StatusCode::NOT_FOUND, id, -32000, "unknown Mcp-Session-Id"); };
+                let _inflight = InflightGuard { mcp: self, sid, request };
                 let args = params["arguments"].as_object().cloned().unwrap_or_default();
                 let result = self.call_tool(backend, sid, params["name"].as_str().unwrap_or(""), &args, &cancel).await;
-                self.session(sid, |s| s.inflight.remove(&request)).await;
                 if cancel.is_cancelled() { return StatusCode::ACCEPTED.into_response(); }
                 rpc_result(id, result.unwrap_or_else(error_result))
             }
@@ -344,7 +355,7 @@ impl Mcp {
 
     async fn handle_delete<B: McpBackend>(&self, backend: &B, headers: HeaderMap) -> Response {
         if !origin_ok(&headers) { return StatusCode::FORBIDDEN.into_response(); }
-        let session = self.sessions.write().await.remove(header(&headers, "mcp-session-id").unwrap_or(""));
+        let session = self.sessions.lock().unwrap().remove(header(&headers, "mcp-session-id").unwrap_or(""));
         let Some(session) = session else { return StatusCode::NOT_FOUND.into_response(); };
         session.cancel.cancel();
         for (kid, autoclose) in session.made { if autoclose { backend.delete_kernel(&kid).await; } }

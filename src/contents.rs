@@ -139,8 +139,7 @@ fn clean_rel(rel: &str) -> String { rel.trim_matches('/').to_string() }
 /// Returns `(logical_abs_under_root, canonical_real_path)`.
 fn checked_path(root: &Path, rel: &str) -> Reply<(PathBuf, PathBuf)> {
     let abs = paths::resolve(root, rel).map_err(bad_request)?;
-    let canon_root = root.canonicalize()?;
-    let real = paths::realpath(&canon_root, rel).map_err(bad_request)?;
+    let real = paths::realpath(root, rel).map_err(bad_request)?;
     Ok((abs, real))
 }
 
@@ -195,16 +194,20 @@ pub struct PostBody { pub copy_from: Option<String>, pub ext: Option<String>, #[
 #[derive(Deserialize, JsonSchema)]
 pub struct PatchBody { pub path: String }
 
+fn model_type(requested: Option<&str>, notebook: bool) -> Reply<&str> {
+    match requested {
+        Some("") | None => Ok(if notebook { "notebook" } else { "file" }), Some(t @ ("directory" | "file" | "notebook")) => Ok(t),
+        Some(other) => Err(bad_request(format!("invalid type {other:?}")))
+    }
+}
+
 /// Save a file, notebook, or directory at `rel` under `root`. Returns `(model, created)`.
 pub fn save_model(root: &Path, rel: &str, body: PutBody) -> Reply<(ContentsModel, bool)> {
     if body.copy_from.is_some() { return Err(bad_request("Cannot copy with PUT, only POST")); }
     let rel = clean_rel(rel);
     let (abs, _) = checked_path(root, &rel)?;
     let existed = entry_exists(&abs);
-    let typ = match body.type_.as_deref() {
-        Some("") | None => { if rel.ends_with(".ipynb") { "notebook" } else { "file" } } Some(t @ ("directory" | "file" | "notebook")) => t,
-        Some(other) => return Err(bad_request(format!("invalid type {other:?}")))
-    };
+    let typ = model_type(body.type_.as_deref(), rel.ends_with(".ipynb"))?;
     let model = if typ == "directory" {
         if abs.is_file() { return Err(fail(StatusCode::CONFLICT, format!("{rel:?} is an existing file"))); }
         fs::create_dir_all(&abs)?;
@@ -248,12 +251,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn next_copy_path(dir: &Path, src_name: &str) -> PathBuf {
-    let p = dir.join(src_name);
-    if !entry_exists(&p) { return p; }
     let (stem, ext) = if let Some(base) = src_name.strip_suffix(".ipynb") { (base, ".ipynb") }
     else if let Some((s, _)) = src_name.rsplit_once('.') { (s, &src_name[s.len()..]) }
     else { (src_name, "") };
-    (1..).map(|n| dir.join(format!("{stem}-Copy{n}{ext}"))).find(|cand| !entry_exists(cand)).unwrap()
+    next_untitled_path(dir, stem, ext, "-Copy")
 }
 
 fn next_untitled_path(dir: &Path, base: &str, ext: &str, sep: &str) -> PathBuf {
@@ -267,12 +268,6 @@ fn validate_ext(ext: &str) -> Reply<()> {
     Ok(())
 }
 
-fn check_dest(root: &Path, dst_abs: &Path) -> Reply<()> {
-    let rel = dst_abs.strip_prefix(root).map_err(|_| bad_request("destination escapes served root"))?.to_string_lossy();
-    checked_path(root, &rel)?;
-    Ok(())
-}
-
 /// Handle stock Jupyter `POST /api/contents/{dir}`: copy `copy_from` or create untitled file/notebook/dir.
 pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<ContentsModel> {
     let dir_rel = clean_rel(dir_rel);
@@ -283,9 +278,9 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<Contents
         let src_rel = clean_rel(&copy_from);
         let (src_abs, src_real) = checked_path(root, &src_rel)?;
         if !entry_exists(&src_abs) { return Err(fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {src_rel:?}"))); }
+        if src_abs == root { return Err(bad_request("cannot copy root directory")); }
         let src_name = src_abs.file_name().ok_or_else(|| bad_request("cannot copy root directory"))?.to_string_lossy();
         let dst_abs = next_copy_path(&dir_abs, &src_name);
-        check_dest(root, &dst_abs)?;
         if src_abs.is_dir() {
             if dir_real.starts_with(&src_real) { return Err(bad_request("cannot copy a directory into itself")); }
             copy_dir_recursive(&src_abs, &dst_abs)?;
@@ -294,15 +289,11 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<Contents
     }
     let ext = body.ext.unwrap_or_default();
     validate_ext(&ext)?;
-    let typ = match body.type_.as_deref() {
-        Some("") | None => { if ext == ".ipynb" { "notebook" } else { "file" } } Some(t @ ("directory" | "file" | "notebook")) => t,
-        Some(other) => return Err(bad_request(format!("Unexpected model type: {other:?}")))
-    };
+    let typ = model_type(body.type_.as_deref(), ext == ".ipynb")?;
     let target = match typ {
         "directory" => next_untitled_path(&dir_abs, "Untitled Folder", "", " "), "notebook" => next_untitled_path(&dir_abs, "Untitled", ".ipynb", ""),
         _ => next_untitled_path(&dir_abs, "untitled", &ext, "")
     };
-    check_dest(root, &target)?;
     if typ != "directory" { return write_content(root, &target, typ, None, None); }
     fs::create_dir(&target)?;
     stat_model(root, &target).ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "created directory disappeared"))

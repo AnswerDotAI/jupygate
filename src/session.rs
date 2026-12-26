@@ -15,6 +15,7 @@ impl Msg {
     pub fn parent_id(&self) -> Option<&str> { self.parent_header.get("msg_id").and_then(Value::as_str) }
     pub fn parent_session(&self) -> Option<&str> { self.parent_header.get("session").and_then(Value::as_str) }
     pub fn is_execute(&self) -> bool { self.channel == "shell" && self.msg_type() == "execute_request" }
+    pub fn is_output(&self) -> bool { matches!(self.msg_type(), "stream" | "display_data" | "execute_result" | "error") }
 }
 
 impl std::ops::Deref for Msg {
