@@ -69,7 +69,7 @@ struct McpSession {
 /// Per-session kernel-creation defaults, sent by the client as a `jupygate` extension field in the initialize params. `env` merges over the kernel's inherited environment.
 #[derive(Default, Clone, serde::Deserialize)]
 #[serde(default)]
-struct Defaults { cwd: Option<String>, env: Option<HashMap<String, String>>, startup: Option<String>, quiet: bool }
+struct Defaults { cwd: Option<String>, env: Option<HashMap<String, String>>, startup: Option<String>, quiet: bool, cull_idle: Option<f64> }
 
 /// MCP transport sessions. The current-kernel pointer lives here, never in model-visible tool arguments.
 pub struct Mcp { sessions: RwLock<HashMap<String, McpSession>>, server_name: &'static str, server_version: &'static str }
@@ -219,8 +219,8 @@ impl Mcp {
         let autoclose = bool_arg(args, "autoclose")?.unwrap_or(true);
         let d = self.session(sid, |s| s.defaults.clone()).await.unwrap_or_default();
         let cwd = arg(args, "cwd")?.filter(|c| !c.is_empty()).map(String::from).or_else(|| d.cwd.clone());
-        let input =
-            LaunchInput { name: Some(kernel.into()), cwd, appendenv: merge_caller_env(d.env.as_ref()), launcher: Some("mcp".into()), ..Default::default() };
+        let input = LaunchInput { name: Some(kernel.into()), cwd, appendenv: merge_caller_env(d.env.as_ref()),
+            cull_idle: autoclose.then_some(d.cull_idle).flatten(), launcher: Some("mcp".into()), ..Default::default() };
         let m = backend.create_kernel(input).await.map_err(|e| e.1)?;
         let startup = match run_startup(backend, &m, &d, cancel).await {
             Ok(output) => output, Err(e) => { backend.delete_kernel(&m.id).await; return Err(format!("{e}\nThe kernel was stopped.")); }
@@ -296,6 +296,9 @@ impl Mcp {
             let defaults = match serde_json::from_value::<Option<Defaults>>(params["jupygate"].clone()) {
                 Ok(d) => d.unwrap_or_default(), Err(e) => return refuse(StatusCode::OK, id, -32602, &format!("invalid params.jupygate: {e}"))
             };
+            if defaults.cull_idle.is_some_and(|s| !s.is_finite() || s < 0.0) {
+                return refuse(StatusCode::OK, id, -32602, "cull_idle must be a non-negative number of seconds");
+            }
             let protocol = PROTOCOLS.into_iter().find(|p| params["protocolVersion"] == *p).unwrap_or(PROTOCOLS[0]);
             let sid = self.initialize_session(sid, protocol, defaults).await;
             let result = json!({
