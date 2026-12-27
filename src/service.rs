@@ -8,19 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "macos")] use std::process::Stdio;
 
-/// Binary and service identifiers parameterized so both `jupygate` and `rustygate` share this module.
-pub struct ServiceMeta { pub bin: &'static str, pub label: &'static str, pub unit: &'static str, pub description: &'static str, pub log_name: &'static str }
-
-pub const JUPYGATE: ServiceMeta =
-    ServiceMeta { bin: "jupygate", label: "ai.answerdotai.jupygate", unit: "jupygate.service", description: "jupygate Jupyter gateway", log_name: "jupygate" };
+use crate::bootstrap::{self, BootstrapOpts, EnvSpec};
 
 type Result<T> = std::result::Result<T, String>;
 
-fn usage(meta: &ServiceMeta) -> String {
+#[cfg(target_os = "macos")]
+fn label(name: &str) -> String { format!("ai.answerdotai.{name}") }
+fn unit(name: &str) -> String { format!("{name}.service") }
+
+fn usage(name: &str) -> String {
     format!(
-        "usage: {} service <install|uninstall|start|stop|restart|status> [install options]\n\
-         install options: [--workdir DIR] [--env-file PATH], plus any server option",
-        meta.bin
+        "usage: {name} service <install|uninstall|start|stop|restart|status> [install options]\n\
+         install options: [--workdir DIR] [--env-file PATH], plus any server option"
     )
 }
 
@@ -32,16 +31,16 @@ pub struct Config {
     pub workdir: PathBuf, pub env_file: Option<PathBuf>, pub token_file: Option<PathBuf>, pub xdg_data_home: Option<PathBuf>, pub server: Vec<String>
 }
 
-fn manager(meta: &ServiceMeta) -> Result<Manager> {
+fn manager(name: &str) -> Result<Manager> {
     #[cfg(target_os = "macos")]
-    { let _ = meta; Ok(Manager::Launchd) }
+    { let _ = name; Ok(Manager::Launchd) }
     #[cfg(target_os = "linux")]
-    { let _ = meta; Ok(Manager::Systemd) }
+    { let _ = name; Ok(Manager::Systemd) }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    { Err(format!("{} service requires launchd or systemd", meta.bin)) }
+    { Err(format!("{name} service requires launchd or systemd")) }
 }
 
-fn home() -> Result<PathBuf> { crate::bootstrap::env_path("HOME").ok_or_else(|| "HOME is not set".into()) }
+fn home() -> Result<PathBuf> { bootstrap::env_path("HOME").ok_or_else(|| "HOME is not set".into()) }
 
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> { std::path::absolute(path).map_err(|e| format!("cannot resolve path: {e}")) }
 
@@ -52,13 +51,12 @@ fn existing(path: &str, name: &str, kind: fn(&Path) -> bool) -> Result<PathBuf> 
 }
 
 /// Resolve paths before the service changes its working directory. Returns `None` on `--help`/`-h`.
-fn parse_install(
-    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<Option<Config>> {
+fn parse_install(spec: &EnvSpec, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<Option<Config>> {
     let (mut workdir, mut root, mut env_file, mut token_file, mut server) = (".".to_string(), ".".to_string(), None, None, vec![]);
-    let mut opts = crate::bootstrap::BootstrapOpts::default();
+    let mut opts = BootstrapOpts::default();
     let mut args = args.iter().cloned();
     while let Some(a) = args.next() {
-        let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{}", usage(meta)));
+        let mut val = || args.next().ok_or_else(|| format!("{a} needs a value\n{}", usage(spec.name)));
         match a.as_str() {
             "--help" | "-h" => return Ok(None),
             "--workdir" => workdir = val()?,
@@ -79,7 +77,7 @@ fn parse_install(
     if let Some(p) = &opts.env_dir { server.extend(["--env-dir".into(), absolute(p)?.display().to_string()]); }
     if let Some(p) = &opts.base { server.extend(["--base".into(), p.display().to_string()]); }
     validate(&server)?;
-    let xdg_data_home = crate::bootstrap::env_path("XDG_DATA_HOME");
+    let xdg_data_home = bootstrap::env_path("XDG_DATA_HOME");
     Ok(Some(Config { workdir: existing(&workdir, "working directory", Path::is_dir)?, env_file, token_file, xdg_data_home, server }))
 }
 
@@ -112,27 +110,27 @@ const SYSTEMD_SYS_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 /// Keep the installer's data directory as a default, not an explicit --env-dir overriding the service's environment file.
 fn service_env(binary: &Path, config: &Config, system: &str) -> Vec<(&'static str, String)> {
     let mut vars = vec![("PATH", format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()))];
-    if let Some(venv) = crate::bootstrap::venv_prefix(binary) { vars.push(("VIRTUAL_ENV", venv.display().to_string())); }
+    if let Some(venv) = bootstrap::venv_prefix(binary) { vars.push(("VIRTUAL_ENV", venv.display().to_string())); }
     if let Some(xdg) = config.xdg_data_home.as_deref().filter(|p| p.is_absolute()) { vars.push(("XDG_DATA_HOME", xdg.display().to_string())); }
     vars
 }
 
 #[cfg(target_os = "macos")]
-pub fn launchd_plist(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: &Config, home: &Path) -> Result<Vec<u8>> {
+pub fn launchd_plist(name: &str, cmd: &[String], binary: &Path, config: &Config, home: &Path) -> Result<Vec<u8>> {
     let mut keep_alive = Dictionary::new();
     keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
     let mut envs = Dictionary::new();
     for (k, v) in service_env(binary, config, LAUNCHD_SYS_PATH) { envs.insert(k.into(), Value::String(v)); }
     let mut dict = Dictionary::new();
-    dict.insert("Label".into(), Value::String(meta.label.into()));
+    dict.insert("Label".into(), Value::String(label(name)));
     dict.insert("ProgramArguments".into(), Value::Array(cmd.iter().cloned().map(Value::String).collect()));
     dict.insert("WorkingDirectory".into(), Value::String(config.workdir.display().to_string()));
     dict.insert("RunAtLoad".into(), Value::Boolean(true));
     dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
     dict.insert("EnvironmentVariables".into(), Value::Dictionary(envs));
     dict.insert("ProcessType".into(), Value::String("Background".into()));
-    dict.insert("StandardOutPath".into(), Value::String(home.join(format!("Library/Logs/{}.log", meta.log_name)).display().to_string()));
-    dict.insert("StandardErrorPath".into(), Value::String(home.join(format!("Library/Logs/{}.err.log", meta.log_name)).display().to_string()));
+    dict.insert("StandardOutPath".into(), Value::String(home.join(format!("Library/Logs/{name}.log")).display().to_string()));
+    dict.insert("StandardErrorPath".into(), Value::String(home.join(format!("Library/Logs/{name}.err.log")).display().to_string()));
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &Value::Dictionary(dict)).map_err(|e| format!("cannot build launchd plist: {e}"))?;
     Ok(out)
@@ -145,19 +143,19 @@ fn systemd_path(path: &Path) -> String {
         .map(|&c| if c.is_ascii_alphanumeric() || b"/._-".contains(&c) { (c as char).to_string() } else { format!("\\x{c:02x}") }).collect()
 }
 
-pub fn systemd_unit(meta: &ServiceMeta, cmd: &[String], binary: &Path, config: &Config) -> String {
+pub fn systemd_unit(name: &str, cmd: &[String], binary: &Path, config: &Config) -> String {
     let envs = service_env(binary, config, SYSTEMD_SYS_PATH).into_iter().map(|(k, v)| format!("Environment={}", systemd_quote(&format!("{k}={v}"))))
         .collect::<Vec<_>>().join("\n");
     format!(
-        "[Unit]\nDescription={}\n\n[Service]\nExecStart={}\nWorkingDirectory={}\n{}\nRestart=on-failure\nKillSignal=SIGINT\nKillMode=mixed\n\n[Install]\nWantedBy=default.target\n",
-        meta.description, cmd.iter().map(|s| systemd_quote(s)).collect::<Vec<_>>().join(" "), systemd_path(&config.workdir), envs
+        "[Unit]\nDescription={name} Jupyter gateway\n\n[Service]\nExecStart={}\nWorkingDirectory={}\n{}\nRestart=on-failure\nKillSignal=SIGINT\nKillMode=mixed\n\n[Install]\nWantedBy=default.target\n",
+        cmd.iter().map(|s| systemd_quote(s)).collect::<Vec<_>>().join(" "), systemd_path(&config.workdir), envs
     )
 }
 
-fn service_path(meta: &ServiceMeta, manager: Manager, home: &Path) -> PathBuf {
+fn service_path(name: &str, manager: Manager, home: &Path) -> PathBuf {
     match manager {
-        #[cfg(target_os = "macos")] Manager::Launchd => home.join("Library/LaunchAgents").join(format!("{}.plist", meta.label)),
-        Manager::Systemd => home.join(".config/systemd/user").join(meta.unit)
+        #[cfg(target_os = "macos")] Manager::Launchd => home.join("Library/LaunchAgents").join(format!("{}.plist", label(name))),
+        Manager::Systemd => home.join(".config/systemd/user").join(unit(name))
     }
 }
 
@@ -175,21 +173,21 @@ fn checked(command: &mut Command) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_target(meta: &ServiceMeta) -> String { format!("gui/{}/{}", unsafe { libc::getuid() }, meta.label) }
+fn launch_target(name: &str) -> String { format!("gui/{}/{}", unsafe { libc::getuid() }, label(name)) }
 
 #[cfg(target_os = "macos")]
-fn launchd_loaded(meta: &ServiceMeta) -> bool {
-    Command::new("launchctl").args(["print", &launch_target(meta)]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+fn launchd_loaded(name: &str) -> bool {
+    Command::new("launchctl").args(["print", &launch_target(name)]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_stop(meta: &ServiceMeta) -> Result<()> {
-    if launchd_loaded(meta) { checked(Command::new("launchctl").args(["bootout", &launch_target(meta)])) } else { Ok(()) }
+fn launchd_stop(name: &str) -> Result<()> {
+    if launchd_loaded(name) { checked(Command::new("launchctl").args(["bootout", &launch_target(name)])) } else { Ok(()) }
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_start(meta: &ServiceMeta, path: &Path) -> Result<()> {
-    if launchd_loaded(meta) { checked(Command::new("launchctl").args(["kickstart", &launch_target(meta)])) } else {
+fn launchd_start(name: &str, path: &Path) -> Result<()> {
+    if launchd_loaded(name) { checked(Command::new("launchctl").args(["kickstart", &launch_target(name)])) } else {
         checked(Command::new("launchctl").args(["bootstrap", &format!("gui/{}", unsafe { libc::getuid() }), &path.display().to_string()]))
     }
 }
@@ -199,38 +197,39 @@ fn systemctl(args: &[&str], check: bool) -> Result<i32> {
     if check && !status.success() { Err(format!("systemctl {} exited with {status}", args.join(" "))) } else { Ok(status.code().unwrap_or(1)) }
 }
 
-fn install(
-    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
-    let Some(config) = parse_install(meta, spec, args, validate)? else { println!("{}", usage(meta)); return Ok(0); };
-    let manager = manager(meta)?;
+fn install(spec: &EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
+    let name = spec.name;
+    let Some(config) = parse_install(spec, args, validate)? else { println!("{}", usage(name)); return Ok(0); };
+    let manager = manager(name)?;
     let home = home()?;
     if let Some(path) = &config.token_file { ensure_token(path)?; }
-    let binary = kernmini::resolve_program(Path::new(program)).ok_or_else(|| format!("{} executable not found on PATH: {program}", meta.bin))?;
+    let binary = kernmini::resolve_program(Path::new(program)).ok_or_else(|| format!("{name} executable not found on PATH: {program}"))?;
     let cmd = server_command(&binary, &config);
-    let path = service_path(meta, manager, &home);
+    let path = service_path(name, manager, &home);
     match manager {
         #[cfg(target_os = "macos")]
         Manager::Launchd => {
-            launchd_stop(meta)?;
-            write_service(&path, &launchd_plist(meta, &cmd, &binary, &config, &home)?)?;
-            launchd_start(meta, &path)?;
+            launchd_stop(name)?;
+            write_service(&path, &launchd_plist(name, &cmd, &binary, &config, &home)?)?;
+            launchd_start(name, &path)?;
         }
         Manager::Systemd => {
-            write_service(&path, systemd_unit(meta, &cmd, &binary, &config).as_bytes())?;
+            let unit = unit(name);
+            write_service(&path, systemd_unit(name, &cmd, &binary, &config).as_bytes())?;
             systemctl(&["daemon-reload"], true)?;
-            systemctl(&["enable", meta.unit], true)?;
-            systemctl(&["restart", meta.unit], true)?;
+            systemctl(&["enable", &unit], true)?;
+            systemctl(&["restart", &unit], true)?;
         }
     }
     println!("installed {}", path.display());
     Ok(0)
 }
 
-fn uninstall(meta: &ServiceMeta) -> Result<i32> {
-    let manager = manager(meta)?;
-    let path = service_path(meta, manager, &home()?);
+fn uninstall(name: &str) -> Result<i32> {
+    let manager = manager(name)?;
+    let path = service_path(name, manager, &home()?);
     match manager {
-        #[cfg(target_os = "macos")] Manager::Launchd => launchd_stop(meta)?, Manager::Systemd => { systemctl(&["disable", "--now", meta.unit], false)?; }
+        #[cfg(target_os = "macos")] Manager::Launchd => launchd_stop(name)?, Manager::Systemd => { systemctl(&["disable", "--now", &unit(name)], false)?; }
     }
     if path.exists() { fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?; }
     if manager == Manager::Systemd { systemctl(&["daemon-reload"], true)?; }
@@ -238,29 +237,28 @@ fn uninstall(meta: &ServiceMeta) -> Result<i32> {
     Ok(0)
 }
 
-fn control(meta: &ServiceMeta, action: &str) -> Result<i32> {
-    let manager = manager(meta)?;
-    let path = service_path(meta, manager, &home()?);
-    if !path.exists() { return Err(format!("{} service is not installed", meta.bin)); }
+fn control(name: &str, action: &str) -> Result<i32> {
+    let manager = manager(name)?;
+    let path = service_path(name, manager, &home()?);
+    if !path.exists() { return Err(format!("{name} service is not installed")); }
     match (manager, action) {
-        #[cfg(target_os = "macos")] (Manager::Launchd, "start") => launchd_start(meta, &path).map(|_| 0),
-        #[cfg(target_os = "macos")] (Manager::Launchd, "stop") => launchd_stop(meta).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "start") => launchd_start(name, &path).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "stop") => launchd_stop(name).map(|_| 0),
         #[cfg(target_os = "macos")]
-        (Manager::Launchd, "restart") if launchd_loaded(meta) => checked(Command::new("launchctl").args(["kickstart", "-k", &launch_target(meta)])).map(|_| 0),
-        #[cfg(target_os = "macos")] (Manager::Launchd, "restart") => launchd_start(meta, &path).map(|_| 0),
-        #[cfg(target_os = "macos")] (Manager::Launchd, "status") => Command::new("launchctl").args(["print", &launch_target(meta)]).status()
+        (Manager::Launchd, "restart") if launchd_loaded(name) => checked(Command::new("launchctl").args(["kickstart", "-k", &launch_target(name)])).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "restart") => launchd_start(name, &path).map(|_| 0),
+        #[cfg(target_os = "macos")] (Manager::Launchd, "status") => Command::new("launchctl").args(["print", &launch_target(name)]).status()
             .map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run launchctl: {e}")),
-        (Manager::Systemd, "start" | "stop" | "restart" | "status") => systemctl(&[action, meta.unit], action != "status"),
-        _ => Err(format!("unknown service command {action}\n{}", usage(meta)))
+        (Manager::Systemd, "start" | "stop" | "restart" | "status") => systemctl(&[action, &unit(name)], action != "status"),
+        _ => Err(format!("unknown service command {action}\n{}", usage(name)))
     }
 }
 
-pub fn run(
-    meta: &ServiceMeta, spec: &crate::bootstrap::EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
-    let Some(action) = args.first().map(String::as_str) else { return Err(usage(meta)) };
+pub(crate) fn run(spec: &EnvSpec, program: &str, args: &[String], validate: impl FnOnce(&[String]) -> Result<()>) -> Result<i32> {
+    let Some(action) = args.first().map(String::as_str) else { return Err(usage(spec.name)) };
     match action {
-        "--help" | "-h" => { println!("{}", usage(meta)); Ok(0) } "install" => install(meta, spec, program, &args[1..], validate),
-        "uninstall" if args.len() == 1 => uninstall(meta), "start" | "stop" | "restart" | "status" if args.len() == 1 => control(meta, action),
-        _ => Err(usage(meta))
+        "--help" | "-h" => { println!("{}", usage(spec.name)); Ok(0) } "install" => install(spec, program, &args[1..], validate),
+        "uninstall" if args.len() == 1 => uninstall(spec.name), "start" | "stop" | "restart" | "status" if args.len() == 1 => control(spec.name, action),
+        _ => Err(usage(spec.name))
     }
 }

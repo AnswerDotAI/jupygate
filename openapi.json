@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "jupygate",
-    "version": "0.2.1"
+    "version": "0.2.5"
   },
   "paths": {
     "/": {
@@ -826,6 +826,19 @@
     "/api/terminals": {
       "get": {
         "operationId": "terminals.list_terms",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "default": {
             "description": "Error",
@@ -1461,11 +1474,28 @@
           }
         }
       },
+      "PathQ": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "TermModel": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "alive": {
             "type": "boolean"
@@ -1484,6 +1514,12 @@
         "type": "object",
         "properties": {
           "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
             "type": [
               "string",
               "null"

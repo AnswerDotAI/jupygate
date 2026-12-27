@@ -4,6 +4,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{Map, Value, json};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::env;
 use std::future::Future;
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::api::{Body, Reply};
-use crate::gateway::{KernelEntry, KernelModel, KernelPool, LaunchInput, ManagedKernel};
+use crate::gateway::{KernelBackend, KernelEntry, KernelModel, KernelPool, LaunchInput, ManagedKernel};
 use crate::kernelspec;
 use crate::server::origin_ok;
 use crate::session::{Msg, iopub};
@@ -46,15 +47,9 @@ pub fn merge_caller_env(caller_env: Option<&HashMap<String, String>>) -> Option<
 }
 
 /// What the shared `/mcp` routes need from a gateway, `jupygate` or `rustygate`.
-pub trait McpBackend: Clone + Send + Sync + 'static {
-    type Entry: KernelEntry;
+pub trait McpBackend: KernelBackend {
     fn mcp(&self) -> &Mcp;
-    fn pool(&self) -> &Arc<KernelPool<Self::Entry>>;
-    fn create_kernel(&self, input: LaunchInput) -> impl Future<Output = Reply<KernelModel>> + Send;
-    /// Delete a kernel, and forget it in every MCP session.
-    fn delete_kernel(&self, kid: &str) -> impl Future<Output = bool> + Send;
-    /// Restart a kernel. One that fails to restart is deleted.
-    fn restart_kernel(&self, kid: &str) -> impl Future<Output = Reply<KernelModel>> + Send;
+    fn create_kernel(&self, input: LaunchInput) -> impl Future<Output = Reply<Self::Model>> + Send;
 }
 
 /// One client's session. `cancel` ends all its requests, and `inflight` holds a child token for each. `made` maps each kernel the session created to its autoclose setting.
@@ -70,12 +65,12 @@ struct McpSession {
 struct Defaults { cwd: Option<String>, env: Option<HashMap<String, String>>, startup: Option<String>, quiet: bool, cull_idle: Option<f64> }
 
 /// MCP transport sessions. The current-kernel pointer lives here, never in model-visible tool arguments.
-pub struct Mcp { sessions: Mutex<HashMap<String, McpSession>>, server_name: &'static str, server_version: &'static str }
+pub struct Mcp { sessions: Mutex<HashMap<String, McpSession>>, server_name: &'static str }
 
 struct InflightGuard<'a> { mcp: &'a Mcp, sid: &'a str, request: String }
 impl Drop for InflightGuard<'_> { fn drop(&mut self) { self.mcp.session(self.sid, |s| s.inflight.remove(&self.request)); } }
 
-impl Default for Mcp { fn default() -> Self { Self::new("jupygate", env!("CARGO_PKG_VERSION")) } }
+impl Default for Mcp { fn default() -> Self { Self::new("jupygate") } }
 fn rpc_result(id: Value, result: Value) -> Value { json!({"jsonrpc": "2.0", "id": id, "result": result}) }
 
 fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
@@ -101,6 +96,7 @@ fn tools(kernels: &[String]) -> Vec<Value> {
             json!({
                 "kernel": {"type": "string", "enum": kernels, "description": "Kernel implementation"},
                 "autoclose": {"type": "boolean", "description": "Stop the new kernel at session end (default true)"},
+                "cwd": {"type": "string", "description": "Working directory for the new kernel"},
             }), Some("kernel")), ("use_kernel", "Select an already-running kernel as current for this MCP session, without changing or restarting it.",
             kernel("Kernel id or unique id prefix"), Some("kernel")),
         ("delete_kernel", "Stop a kernel permanently and forget it. With no argument, stops this MCP session's current kernel.", target.clone(), None), ("exec",
@@ -172,7 +168,7 @@ async fn run_startup<B: McpBackend>(backend: &B, m: &KernelModel, d: &Defaults, 
 const NO_CURRENT: &str = "no current kernel: call create or use_kernel first";
 
 impl Mcp {
-    pub fn new(server_name: &'static str, server_version: &'static str) -> Self { Self { sessions: Mutex::new(HashMap::new()), server_name, server_version } }
+    pub fn new(server_name: &'static str) -> Self { Self { sessions: Mutex::new(HashMap::new()), server_name } }
 
     /// Count each session as a connection to its current kernel.
     pub fn add_connections<'a>(&self, models: impl IntoIterator<Item = &'a mut KernelModel>) {
@@ -232,8 +228,9 @@ impl Mcp {
         let cwd = arg(args, "cwd")?.filter(|c| !c.is_empty()).map(String::from).or_else(|| d.cwd.clone());
         let input = LaunchInput { name: Some(kernel.into()), cwd, appendenv: merge_caller_env(d.env.as_ref()),
             cull_idle: autoclose.then_some(d.cull_idle).flatten(), launcher: Some("mcp".into()), ..Default::default() };
-        let m = backend.create_kernel(input).await.map_err(|e| e.1)?;
-        let startup = match run_startup(backend, &m, &d, cancel).await {
+        let model = backend.create_kernel(input).await.map_err(|e| e.1)?;
+        let m = model.borrow();
+        let startup = match run_startup(backend, m, &d, cancel).await {
             Ok(output) => output, Err(e) => { backend.delete_kernel(&m.id).await; return Err(format!("{e}\nThe kernel was stopped.")); }
         };
         // `DELETE /mcp` may have ended the session meanwhile.
@@ -242,7 +239,7 @@ impl Mcp {
             s.current = Some(m.id.clone());
         });
         if selected.is_none() { if autoclose { backend.delete_kernel(&m.id).await; } return Err("MCP session ended".into()); }
-        Ok(started_result(kernel_reply("created", &m), startup))
+        Ok(started_result(kernel_reply("created", m), startup))
     }
 
     async fn call_tool<B: McpBackend>(
@@ -286,7 +283,7 @@ impl Mcp {
                 let kid = self.target(backend, sid, args).await?;
                 let defaults = self.session(sid, |s| s.made.contains_key(&kid).then(|| s.defaults.clone())).flatten();
                 let m = backend.restart_kernel(&kid).await.map_err(|e| e.1)?;
-                let startup = match defaults { Some(d) => run_startup(backend, &m, &d, cancel).await?, None => vec![] };
+                let startup = match defaults { Some(d) => run_startup(backend, m.borrow(), &d, cancel).await?, None => vec![] };
                 Ok(started_result(format!("restarted kernel {kid}"), startup))
             }
             "interrupt" => {
@@ -315,7 +312,7 @@ impl Mcp {
             let result = json!({
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": self.server_name, "version": self.server_version},
+                "serverInfo": {"name": self.server_name, "version": backend.version()},
                 "jupygate": true,
                 "instructions": "Select a kernel with create(kernel=...) or use_kernel(kernel=...), then run code with exec(code=...). Kernel implementations are listed in create's schema; creation and selection return usage guidance. New kernels require an explicit implementation; exec never creates or switches kernels. Kernels this session creates autoclose by default. Python startup/inspectors run only in Python kernels this session creates.",
             });
@@ -337,14 +334,17 @@ impl Mcp {
             "ping" => rpc_result(id, json!({})),
             "tools/list" => rpc_result(id, json!({"tools": tools(&kernelspec::names().await)})),
             "tools/call" => {
+                let args = match params.get("arguments") {
+                    None | Some(Value::Null) => Map::new(), Some(Value::Object(m)) => m.clone(),
+                    Some(_) => return refuse(StatusCode::OK, id, -32602, "params.arguments must be an object")
+                };
                 let request = id.to_string();
                 let Some(cancel) = self.session(sid, |s| {
-                    let token = s.cancel.child_token();
-                    s.inflight.insert(request.clone(), token.clone());
-                    token
+                    let cancel = s.cancel.child_token();
+                    s.inflight.insert(request.clone(), cancel.clone());
+                    cancel
                 }) else { return refuse(StatusCode::NOT_FOUND, id, -32000, "unknown Mcp-Session-Id"); };
                 let _inflight = InflightGuard { mcp: self, sid, request };
-                let args = params["arguments"].as_object().cloned().unwrap_or_default();
                 let result = self.call_tool(backend, sid, params["name"].as_str().unwrap_or(""), &args, &cancel).await;
                 if cancel.is_cancelled() { return StatusCode::ACCEPTED.into_response(); }
                 rpc_result(id, result.unwrap_or_else(error_result))
@@ -374,10 +374,8 @@ async fn post<S: McpBackend>(State(app): State<S>, headers: HeaderMap, Body(msg)
 
 async fn delete_session<S: McpBackend>(State(app): State<S>, headers: HeaderMap) -> Response { app.mcp().handle_delete(&app, headers).await }
 
-pub fn routes<S: McpBackend>() -> crate::openapi::RouteSet<S> {
-    use crate::openapi::{Route, RouteSet};
-    RouteSet { router: axum::Router::new().route("/mcp", axum::routing::post(post::<S>).delete(delete_session::<S>)), routes: vec![
-        Route { method: "post", path: "/mcp", handler: concat!(module_path!(), "::post"), public: false, query: None, body: None, ret: None },
-        Route { method: "delete", path: "/mcp", handler: concat!(module_path!(), "::delete_session"), public: false, query: None, body: None, ret: None },
-    ] }
+crate::routes! {
+    <S: McpBackend>;
+    post "/mcp" => post,
+    delete "/mcp" => delete_session,
 }

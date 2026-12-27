@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")] use jupygate::service::launchd_plist;
-use jupygate::service::{Config, JUPYGATE, server_command, systemd_unit};
+use jupygate::service::{Config, server_command, systemd_unit};
 #[cfg(target_os = "macos")] use plist::Value;
 use std::fs;
 #[cfg(target_os = "macos")] use std::io::Cursor;
@@ -21,7 +21,7 @@ fn builds_native_service_definitions() {
 
     #[cfg(target_os = "macos")]
     {
-        let bytes = launchd_plist(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &config, Path::new("/Users/a")).unwrap();
+        let bytes = launchd_plist("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config, Path::new("/Users/a")).unwrap();
         let plist = Value::from_reader_xml(Cursor::new(bytes)).unwrap();
         let dict = plist.as_dictionary().unwrap();
         assert_eq!(dict["Label"].as_string(), Some("ai.answerdotai.jupygate"));
@@ -32,26 +32,26 @@ fn builds_native_service_definitions() {
         assert_eq!(envs["PATH"].as_string().unwrap(), "/venv/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
         assert!(!envs.contains_key("VIRTUAL_ENV"));
 
-        let vbytes = launchd_plist(&JUPYGATE, &cmd, &venv_bin, &config, Path::new("/Users/a")).unwrap();
+        let vbytes = launchd_plist("jupygate", &cmd, &venv_bin, &config, Path::new("/Users/a")).unwrap();
         let vplist = Value::from_reader_xml(Cursor::new(vbytes)).unwrap();
         let venvs = vplist.as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap();
         assert_eq!(venvs["VIRTUAL_ENV"].as_string(), Some(venv.to_str().unwrap()));
     }
 
-    let unit = systemd_unit(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &config);
+    let unit = systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config);
     assert!(unit.contains("WorkingDirectory=/Users/a/x\\x20mojo"));
     assert!(unit.contains("Restart=on-failure\nKillSignal=SIGINT\nKillMode=mixed"));
     assert!(unit.contains("\"/bin/bash\" \"-lc\""));
     assert!(unit.contains("Environment=\"PATH=/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\""));
     assert!(!unit.contains("VIRTUAL_ENV="));
 
-    let vunit = systemd_unit(&JUPYGATE, &cmd, &venv_bin, &config);
+    let vunit = systemd_unit("jupygate", &cmd, &venv_bin, &config);
     assert!(vunit.contains(&format!("Environment=\"VIRTUAL_ENV={}\"", venv.display())));
     let _ = fs::remove_dir_all(&venv);
 
     let config = Config { env_file: None, xdg_data_home: Some("/data/xdg".into()), ..config };
     assert_eq!(server_command(Path::new("/venv/bin/jupygate"), &config)[1..], config.server);
-    assert!(systemd_unit(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &config).contains("Environment=\"XDG_DATA_HOME=/data/xdg\""));
+    assert!(systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config).contains("Environment=\"XDG_DATA_HOME=/data/xdg\""));
     let rel_xdg = Config { xdg_data_home: Some("relative/xdg".into()), ..config };
-    assert!(!systemd_unit(&JUPYGATE, &cmd, Path::new("/venv/bin/jupygate"), &rel_xdg).contains("XDG_DATA_HOME="));
+    assert!(!systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &rel_xdg).contains("XDG_DATA_HOME="));
 }

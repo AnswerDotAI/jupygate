@@ -503,13 +503,6 @@ impl MuxCore {
         if q.is_empty() { map.remove(session_id); }
     }
 
-    pub fn interrupt_reply(&self, session_id: &str, request: &Msg, result: &Result<(), String>) {
-        let content = match result { Ok(()) => json!({"status": "ok"}), Err(e) => json!({"status": "error", "ename": "InterruptError", "evalue": e}) };
-        let mut reply = Msg::new(&self.session, "control", "interrupt_reply", content);
-        reply.parent_header = request.header.clone();
-        self.relay_reply(session_id, reply);
-    }
-
     pub async fn control(&self, msg_type: &str, content: Value) -> Result<(), String> {
         let ch = self.channels().ok_or("kernel has no live channels")?;
         ch.send(&Msg::new(&self.session, "control", msg_type, content)).await
@@ -529,11 +522,6 @@ impl MuxCore {
         }).await.map_err(|_| format!("{msg_type} timed out"))?
     }
 
-    pub async fn delete_subshell(&self, id: &str) -> Result<(), String> {
-        if !self.supports("kernel subshells") { return Ok(()); }
-        self.control("delete_subshell_request", json!({"subshell_id": id})).await
-    }
-
     pub async fn interrupt(&self) -> Result<(), String> { self.control("interrupt_request", json!({})).await }
 
     pub async fn close(&self) {
@@ -549,7 +537,7 @@ impl MuxCore {
 }
 
 /// Run a WebSocket connection against `core`, registering its outgoing queue before invoking `on_connected`, decoding legacy frames, enforcing session binding, and invoking `on_msg`.
-pub async fn serve_ws_with<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_sid: Option<String>, on_connected: impl FnOnce(), mut on_msg: F) where
+pub async fn serve_ws<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_sid: Option<String>, on_connected: impl FnOnce(), mut on_msg: F) where
     F: FnMut(String, Msg) -> Fut, Fut: Future<Output = Result<(), String>> {
     let (mut sink, mut stream) = socket.split();
     let (conn_id, cq, mut rx) = core.add_client(query_sid.as_deref());
@@ -577,6 +565,3 @@ pub async fn serve_ws_with<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_
     tokio::select! { _ = writer => {}, _ = reader => {}, _ = cq.closed.notified() => {} }
     core.drop_client(conn_id);
 }
-
-pub async fn serve_ws<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_sid: Option<String>, on_msg: F) where F: FnMut(String, Msg) -> Fut,
-    Fut: Future<Output = Result<(), String>> { serve_ws_with(socket, core, query_sid, || {}, on_msg).await; }

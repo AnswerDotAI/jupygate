@@ -1,7 +1,11 @@
 //! Reusable kernel lifecycle primitives and standalone kernel mux/registry for `jupygate`.
 
-use axum::http::StatusCode;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Json;
 use kernmini::ConnectionInfo;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,7 +18,7 @@ use tokio::time;
 pub use tokio_util::sync::CancellationToken;
 pub use tokio_util::task::TaskTracker;
 
-use crate::api::{Fail, Reply, bad_request, fail};
+use crate::api::{Fail, Qry, Reply, bad_request, fail};
 use crate::channels::KernelChannels;
 use crate::kernelspec;
 use crate::mux_core::{ChannelState, MuxCore};
@@ -198,9 +202,8 @@ pub trait KernelEntry: Send + Sync + Sized + 'static {
     fn init(self: &Arc<Self>, _ch: Arc<KernelChannels>) -> impl Future<Output = Result<(), String>> + Send { async { Ok(()) } }
     fn on_stop_channels(&self) {}
     fn on_close(self: &Arc<Self>) -> impl Future<Output = ()> + Send { async {} }
+    fn on_connected(&self) {}
     fn handle_message(&self, session_id: &str, msg: Msg) -> impl Future<Output = Result<(), String>> + Send { self.core().handle_message(session_id, msg) }
-    /// For a kernel that can't cancel running code: whether interrupting it now needs the restart
-    fn interrupt_requires_restart(&self) -> bool { true }
     fn on_interrupt(&self) {}
     /// Runs before a restart stops the old process. The function it returns runs once the new process is ready.
     fn on_restart(self: &Arc<Self>) -> impl Future<Output = impl FnOnce() + Send> + Send { async { || {} } }
@@ -212,9 +215,6 @@ pub struct ManagedKernel<E> { pub lifecycle: Arc<KernelLifecycle>, pub entry: Ar
 impl<E> ManagedKernel<E> {
     pub fn kid(&self) -> &str { &self.lifecycle.core.kid }
     pub fn core(&self) -> &Arc<MuxCore> { &self.lifecycle.core }
-
-    /// Whether the kernel can't cancel running code, so that interrupting it means restarting it
-    fn restarts_on_interrupt(&self) -> bool { self.core().supports("interrupt requires restart") }
 }
 
 impl<E: KernelEntry> ManagedKernel<E> { pub async fn model(&self) -> KernelModel { self.lifecycle.model(self.entry.path()).await } }
@@ -305,7 +305,7 @@ impl<E: KernelEntry> KernelPool<E> {
     pub async fn idle(&self, secs: f64, protected: impl Fn(&ManagedKernel<E>, f64) -> bool) -> Vec<String> {
         let t = now();
         self.kernels.read().await.values().filter(|gk| {
-            let Some(cutoff) = cull_cutoff(t, secs, gk.lifecycle.launch.cull_idle, None) else { return false };
+            let Some(cutoff) = cull_cutoff(t, secs, gk.lifecycle.launch.cull_idle) else { return false };
             should_cull(gk.core().last_activity(), cutoff, gk.core().busy(), protected(gk, cutoff))
         }).map(|gk| gk.kid().to_string()).collect()
     }
@@ -403,30 +403,15 @@ impl<E: KernelEntry> KernelPool<E> {
         self.teardowns.spawn(async move { this.run_restart(gk).await }).await?
     }
 
-    /// Interrupt `kid`, by restarting it when it can't cancel its running code.
-    pub async fn interrupt(self: &Arc<Self>, kid: &str) -> Reply<()> {
+    /// Interrupt `kid`.
+    pub async fn interrupt(&self, kid: &str) -> Reply<()> {
         let gk = self.get(kid).await.ok_or_else(no_kernel)?;
-        if gk.restarts_on_interrupt() && gk.entry.interrupt_requires_restart() { return self.restart(kid).await.map(|_| ()); }
         gk.entry.on_interrupt();
         gk.lifecycle.interrupt().await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    /// Deliver a WebSocket client's message, answering an interrupt here when the kernel can't.
-    pub async fn handle_msg(self: &Arc<Self>, kid: &str, session_id: &str, msg: Msg) -> Result<(), String> {
-        let gk = self.get(kid).await.ok_or("no such kernel")?;
-        if msg.channel == "control" && msg.msg_type() == "interrupt_request" {
-            if gk.restarts_on_interrupt() {
-                let result = self.interrupt(kid).await.map_err(|e| e.1);
-                gk.core().interrupt_reply(session_id, &msg, &result);
-                return result;
-            }
-            gk.entry.on_interrupt();
-        }
-        gk.entry.handle_message(session_id, msg).await
-    }
-
     /// Serialize MCP calls. Cancelling stops the wait to submit, or interrupts `code` if it's running.
-    pub async fn mcp_execute(self: &Arc<Self>, kid: &str, code: &str, cancel: &CancellationToken) -> Result<Vec<Msg>, String> {
+    pub async fn mcp_execute(&self, kid: &str, code: &str, cancel: &CancellationToken) -> Result<Vec<Msg>, String> {
         const CANCELLED: &str = "request cancelled";
         let gk = self.get(kid).await.ok_or("no such kernel")?;
         let core = gk.core();
@@ -483,4 +468,70 @@ impl Kernels {
     pub async fn launch(&self, input: LaunchInput, path: Option<String>) -> Reply<KernelModel> {
         Ok(self.create(Launch::resolve(input).await?, KernelMux::new(path)).await?.model().await)
     }
+}
+
+/// What the shared gateway status and `/api/kernels/{kid}` routes need from a host, `jupygate` or `rustygate`.
+pub trait KernelBackend: Clone + Send + Sync + 'static {
+    type Entry: KernelEntry;
+    type Model: serde::Serialize + schemars::JsonSchema + Borrow<KernelModel> + Send + 'static;
+    fn version(&self) -> &'static str;
+    fn pool(&self) -> &Arc<KernelPool<Self::Entry>>;
+    fn kernel_model(&self, kid: &str) -> impl Future<Output = Option<Self::Model>> + Send;
+    /// Delete a kernel and clean up any host-side references to it.
+    fn delete_kernel(&self, kid: &str) -> impl Future<Output = bool> + Send;
+    /// Restart a kernel. One that fails to restart is deleted.
+    fn restart_kernel(&self, kid: &str) -> impl Future<Output = Reply<Self::Model>> + Send;
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Status { version: &'static str, cwd: String }
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ChannelsQ { session_id: Option<String> }
+
+async fn status<S: KernelBackend>(State(app): State<S>) -> Json<Status> {
+    Json(Status { version: app.version(), cwd: app.pool().root().display().to_string() })
+}
+
+async fn get_kernel<S: KernelBackend>(State(app): State<S>, AxPath(kid): AxPath<String>) -> Reply<Json<S::Model>> {
+    app.kernel_model(&kid).await.map(Json).ok_or_else(no_kernel)
+}
+
+async fn delete_kernel<S: KernelBackend>(State(app): State<S>, AxPath(kid): AxPath<String>) -> Reply<StatusCode> {
+    if app.delete_kernel(&kid).await { Ok(StatusCode::NO_CONTENT) } else { Err(no_kernel()) }
+}
+
+async fn interrupt<S: KernelBackend>(State(app): State<S>, AxPath(kid): AxPath<String>) -> Reply<StatusCode> {
+    app.pool().interrupt(&kid).await.map(|()| StatusCode::NO_CONTENT)
+}
+
+async fn restart<S: KernelBackend>(State(app): State<S>, AxPath(kid): AxPath<String>) -> Reply<Json<S::Model>> { app.restart_kernel(&kid).await.map(Json) }
+
+async fn channels_ws<S: KernelBackend>(
+    ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<S>, AxPath(kid): AxPath<String>, Qry(q): Qry<ChannelsQ>) -> Reply {
+    if !crate::server::origin_ok(&headers) { return Err(fail(StatusCode::FORBIDDEN, "Origin does not match Host")); }
+    let gk = app.pool().get(&kid).await.ok_or_else(no_kernel)?;
+    Ok(ws.on_upgrade(move |socket| kernel_client(socket, gk, q.session_id)))
+}
+
+async fn kernel_client<E: KernelEntry>(socket: WebSocket, gk: Arc<ManagedKernel<E>>, sid: Option<String>) {
+    let (core, entry) = (gk.core().clone(), gk.entry.clone());
+    crate::mux_core::serve_ws(socket, core, sid, move || entry.on_connected(), move |session_id, msg| {
+        let gk = gk.clone();
+        async move {
+            if gk.lifecycle.is_deleted() { return Err("no such kernel".into()); }
+            if msg.channel == "control" && msg.msg_type() == "interrupt_request" { gk.entry.on_interrupt(); }
+            gk.entry.handle_message(&session_id, msg).await
+        }
+    }).await;
+}
+
+crate::routes! {
+    <S: KernelBackend>;
+    get "/" => status ret(Status),
+    pub get "/api/kernels/{kid}" => get_kernel ret(S::Model),
+    pub delete "/api/kernels/{kid}" => delete_kernel,
+    pub post "/api/kernels/{kid}/interrupt" => interrupt,
+    pub post "/api/kernels/{kid}/restart" => restart ret(S::Model),
+    pub get "/api/kernels/{kid}/channels" => channels_ws query(ChannelsQ),
 }
