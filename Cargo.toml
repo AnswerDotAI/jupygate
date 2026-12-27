@@ -22,8 +22,8 @@ axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
-aihist = { version = ">=0.2.0, <1", default-features = false }
-kernmini = ">=0.1.28, <1"
+kernmini = ">=0.1.35, <1"
+nbmini = ">=0.1.0, <1"
 nix = { version = "0.32", features = ["signal"] }
 ptymini = ">=0.0.13, <1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }

@@ -6,9 +6,9 @@ use axum::response::{IntoResponse, Json};
 use base64::Engine;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 use std::{fs, io};
 
 use crate::AppState;
@@ -68,35 +68,10 @@ pub fn unq_path(abs: &Path, mut occupied: impl FnMut(&Path) -> bool) -> PathBuf 
     (1..).map(|n| parent.join(format!("{stem}_{n}{ext}"))).find(|p| !occupied(p)).unwrap()
 }
 
-/// Empty nbformat 4.5 notebook JSON value.
-pub fn empty_notebook() -> Value { json!({"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}) }
-
-/// Format a `SystemTime` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
-pub fn rfc3339(t: SystemTime) -> String {
-    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = dur.as_secs() as i64;
-    let micros = dur.subsec_micros();
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Howard Hinnant's civil_from_days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(mo <= 2);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{micros:06}Z")
-}
-
 /// Format Unix epoch seconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
 pub fn rfc3339_secs(secs: f64) -> String {
     let t = if secs.is_finite() && secs > 0.0 { UNIX_EPOCH + std::time::Duration::from_secs_f64(secs) } else { UNIX_EPOCH };
-    rfc3339(t)
+    kernmini::rfc3339(t)
 }
 
 pub fn mtime_secs(md: &fs::Metadata) -> f64 { md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
@@ -128,8 +103,8 @@ pub fn stat_model(root: &Path, abs: &Path) -> Option<ContentsModel> {
     let modified = md.modified().unwrap_or(UNIX_EPOCH);
     let created = md.created().unwrap_or(modified);
     let mimetype = if typ == "file" { Some(guess_mimetype(abs, None)) } else { None };
-    Some(ContentsModel { name, path: rel, type_: typ.into(), writable: !md.permissions().readonly(), created: rfc3339(created),
-        last_modified: rfc3339(modified), size: if md.is_dir() { None } else { Some(md.len()) }, mimetype, content: None, format: None, hash: None,
+    Some(ContentsModel { name, path: rel, type_: typ.into(), writable: !md.permissions().readonly(), created: kernmini::rfc3339(created),
+        last_modified: kernmini::rfc3339(modified), size: if md.is_dir() { None } else { Some(md.len()) }, mimetype, content: None, format: None, hash: None,
         hash_algorithm: None })
 }
 
@@ -223,11 +198,9 @@ fn write_content(root: &Path, abs: &Path, typ: &str, content: Option<Value>, for
     let bytes = match content {
         Some(Value::String(s)) => decode_bytes(&s, format).map_err(bad_request)?,
         other if typ == "notebook" => {
-            let nb = other.unwrap_or_else(empty_notebook);
+            let nb = other.unwrap_or_else(nbmini::empty_notebook);
             if !nb.is_object() { return Err(bad_request("notebook content must be a JSON object or string")); }
-            let mut bytes = serde_json::to_vec_pretty(&nb).expect("notebook JSON serializes");
-            bytes.push(b'\n');
-            bytes
+            nbmini::nb_to_bytes(&nb)
         }
         None => Vec::new(),
         Some(_) => return Err(bad_request("file content must be a string")),

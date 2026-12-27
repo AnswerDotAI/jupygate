@@ -1,8 +1,8 @@
 //! Shared kernel mux mechanics: single `ChannelState` machine, typed `ExecError`, bounded client queues, single-socket session binding, collector registration, stdin parent repair, and legacy WebSocket framing.
 
-use aihist::output::{TEXT_MAX, TEXT_MIMES};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
+use nbmini::output::{TEXT_MAX, TEXT_MIMES};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -123,7 +123,7 @@ impl Running {
         None
     }
 
-    /// Collect the messages that `keep` accepts until execution completes. Text beyond the newest `aihist::output::TEXT_MAX` bytes is dropped, and a message at the front says how much.
+    /// Collect the messages that `keep` accepts until execution completes. Text beyond the newest `nbmini::output::TEXT_MAX` bytes is dropped, and a message at the front says how much.
     pub async fn collect(&mut self, mut keep: impl FnMut(&Msg) -> bool) -> Result<Vec<Msg>, ExecError> {
         let mut out = Outputs::default();
         while let Some(msg) = self.next().await { let msg = msg?; if keep(&msg) { out.push(msg); } }
@@ -362,16 +362,15 @@ impl MuxCore {
         (conn_id, cq, rx)
     }
 
-    /// Verify `conn_id` is still live and resolve its session routing key. Rejects any non-empty `wire_sid` conflicting with an already-bound session (whether from `?session_id=` or an earlier frame), and rejects frames with neither query nor header session.
+    /// Verify `conn_id` is still live and resolve its session routing key. Rejects any `wire_sid` conflicting with an already-bound session (whether from `?session_id=` or an earlier frame), and rejects frames with neither query nor header session.
     fn resolve_client_session(&self, conn_id: u64, wire_sid: Option<&str>) -> Result<String, SessionError> {
         let mut c = self.clients.lock().unwrap();
         if !c.sockets.contains_key(&conn_id) { return Err(SessionError::Disconnected); }
-        let wire = wire_sid.filter(|s| !s.is_empty());
         if let Some(existing) = c.session_of.get(&conn_id) {
-            if let Some(wsid) = wire && wsid != existing { return Err(SessionError::ConflictingSession); }
+            if let Some(wsid) = wire_sid && wsid != existing { return Err(SessionError::ConflictingSession); }
             return Ok(existing.clone());
         }
-        let Some(wsid) = wire else { return Err(SessionError::MissingSession); };
+        let Some(wsid) = wire_sid else { return Err(SessionError::MissingSession); };
         if let Some(old_id) = c.by_session.get(wsid).copied() && old_id != conn_id { c.displace(old_id, &self.pending_stdin); }
         c.by_session.insert(wsid.to_string(), conn_id);
         c.session_of.insert(conn_id, wsid.to_string());
@@ -412,9 +411,7 @@ impl MuxCore {
     }
 
     pub fn iopub_msg(&self, parent: &Map<String, Value>, kind: &str, content: Value) -> Msg {
-        let mut msg = Msg::new(&self.session, "iopub", kind, content);
-        msg.parent_header = parent.clone();
-        msg
+        Msg { message: kernmini::Message { parent_header: parent.clone(), ..self.session.message(kind, content, None) }, channel: "iopub".into() }
     }
 
     pub fn publish(&self, parent: &Map<String, Value>, kind: &str, content: Value) { self.relay_iopub(&self.iopub_msg(parent, kind, content)); }
@@ -453,8 +450,8 @@ impl MuxCore {
     }
 
     pub fn error_reply(&self, session_id: &str, request: &Msg, ename: &str, error: &str) {
-        let mut reply = Msg::new(&self.session, "shell", "execute_reply", json!({"status": "error", "ename": ename, "evalue": error, "traceback": []}));
-        reply.parent_header = request.header.clone();
+        let reply = Msg { message: self.session.reply(request, "execute_reply", json!({"status": "error", "ename": ename, "evalue": error, "traceback": []})),
+            channel: "shell".into() };
         self.relay_reply(session_id, reply);
     }
 
@@ -548,13 +545,12 @@ pub async fn serve_ws<F, Fut>(socket: WebSocket, core: Arc<MuxCore>, query_sid: 
             match m {
                 Message::Text(_) | Message::Binary(_) => {
                     let mut msg = match from_frame(&m) { Ok(msg) => msg, Err(e) => { eprintln!("dropped malformed frame: {e}"); continue; } };
-                    let wire_sid = msg.header.get("session").and_then(Value::as_str).map(String::from);
-                    let sid = match core.resolve_client_session(conn_id, wire_sid.as_deref()) {
+                    let sid = match core.resolve_client_session(conn_id, msg.session()) {
                         Ok(sid) => sid, Err(SessionError::Disconnected) => break,
                         Err(SessionError::ConflictingSession) => { eprintln!("dropped frame with conflicting session on conn {conn_id}"); continue; }
                         Err(SessionError::MissingSession) => { eprintln!("dropped frame without session id on conn {conn_id}"); continue; }
                     };
-                    if wire_sid.as_deref().is_none_or(str::is_empty) { msg.header.insert("session".into(), sid.clone().into()); }
+                    if msg.session().is_none() { msg.header.insert("session".into(), sid.clone().into()); }
                     if let Err(e) = on_msg(sid.clone(), msg).await { eprintln!("dropped frame from {sid}: {e}"); }
                 }
                 Message::Close(_) => break,
