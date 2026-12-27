@@ -18,7 +18,7 @@ use crate::gateway::{KernelBackend, KernelEntry, KernelModel, KernelPool, Launch
 use crate::kernelspec;
 use crate::server::origin_ok;
 use crate::session::{Msg, iopub};
-use aihist::output as render;
+use nbmini::output::{RenderMode, render};
 
 const PROTOCOLS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 
@@ -365,7 +365,7 @@ impl Mcp {
 
 /// MCP content for an execution's iopub messages: the text, then one image per display.
 fn render_output(msgs: &[Msg]) -> Vec<Value> {
-    let r = render::render(iopub(msgs), render::RenderMode::Mcp);
+    let r = render(iopub(msgs), RenderMode::Mcp);
     let text = (!r.text.is_empty() || r.images.is_empty()).then(|| text_block(r.text));
     text.into_iter().chain(r.images.into_iter().map(|(mime, data)| json!({"type": "image", "data": data, "mimeType": mime}))).collect()
 }

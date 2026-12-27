@@ -53,11 +53,7 @@ pub(crate) fn venv_prefix(binary: &Path) -> Option<PathBuf> {
 
 static MANAGED_SPEC_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-fn py_spec(prefix: &Path) -> Option<kernmini::KernelSpec> {
-    let dir = prefix.join("share/jupyter/kernels").join(DEFAULT);
-    let spec = serde_json::from_slice(&fs::read(dir.join("kernel.json")).ok()?).ok()?;
-    Some(kernmini::KernelSpec { name: DEFAULT.into(), spec, dir })
-}
+fn py_spec(prefix: &Path) -> Option<kernmini::KernelSpec> { kernmini::KernelSpec::load(kernmini::kernels_dir(Some(prefix)).ok()?.join(DEFAULT)).ok() }
 
 pub fn managed_py() -> Option<kernmini::KernelSpec> { py_spec(MANAGED_SPEC_DIR.get()?) }
 
