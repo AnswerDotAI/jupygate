@@ -36,8 +36,7 @@ def test_openapi(gateway):
     assert body['$ref'] == '#/components/schemas/CreateKernelBody'
     assert 'username' not in doc['components']['schemas']['CreateKernelBody']['properties']
     assert 'username' not in doc['components']['schemas']['TermCreateBody']['properties']
-    assert {'name', 'alive', 'last_activity'} <= set(doc['components']['schemas']['TermModel']['properties'])
-    assert 'path' not in doc['components']['schemas']['TermModel']['properties']
+    assert {'name', 'path', 'alive', 'last_activity'} <= set(doc['components']['schemas']['TermModel']['properties'])
 
 
 def test_port_file(tmp_path):

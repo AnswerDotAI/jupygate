@@ -11,8 +11,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::{Body, Fail, Reply, bad_request, fail};
-use crate::gateway::{KernelModel, LaunchInput};
-use crate::mcp::McpBackend;
+use crate::gateway::{KernelBackend, KernelModel, LaunchInput};
 use crate::server::{StartOutcome, StartTable};
 
 #[derive(Clone, Serialize, JsonSchema)]

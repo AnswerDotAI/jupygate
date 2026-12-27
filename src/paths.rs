@@ -14,12 +14,6 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-/// Rebase `path` below `old` onto `new`, matching complete path components.
-pub fn repath(path: &str, old: &str, new: &str) -> Option<String> {
-    let suffix = Path::new(path).strip_prefix(old).ok()?;
-    Some(if suffix.as_os_str().is_empty() { new.into() } else { Path::new(new).join(suffix).to_string_lossy().into_owned() })
-}
-
 /// Notebook identity uses one spelling; aliases must not create another held state or kernel.
 pub fn canonical_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let abs = resolve(root, rel)?;

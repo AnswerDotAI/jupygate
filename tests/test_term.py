@@ -49,7 +49,7 @@ def test_terminal_lifecycle(gateway, files_root):
         try:
             _terminal(gateway, a['name'], 'pwd', str((files_root/'proj').resolve()))
             assert http.post('/api/terminals', json=dict(name='projterm', cwd='proj')).json()['name'] == a['name']
-            assert free[0]['name'] != free[1]['name'] and 'path' not in free[0]
+            assert free[0]['name'] != free[1]['name'] and free[0]['path'] is None
             _terminal(gateway, free[0]['name'], 'pwd', str((files_root/'other').resolve()))
             # Scrollback replay and set_size resize.
             _terminal(gateway, free[0]['name'], 'echo SCROLL"BACK_TOKEN"', 'SCROLLBACK_TOKEN')
@@ -72,6 +72,20 @@ def test_terminal_lifecycle(gateway, files_root):
             rcdir = next(l.removeprefix('RC=') for l in buf.splitlines() if l.startswith('RC='))
             _exited(http, rct['name'])
             assert not Path(rcdir).exists(), f'rc temp dir leaked: {rcdir}'
+            # Bound path reuse, `?path=` filtering, and canonical-path validation.
+            bound = http.post('/api/terminals', json=dict(path='proj/d.ipynb')).json()
+            try:
+                assert bound['path'] == 'proj/d.ipynb'
+                assert http.post('/api/terminals', json=dict(path='proj/d.ipynb')).json()['name'] == bound['name']
+                assert [m['name'] for m in http.get('/api/terminals', params=dict(path='proj/d.ipynb')).json()] == [bound['name']]
+                assert len(http.get('/api/terminals', params=dict(path='')).json()) >= 2
+                empty_p = http.post('/api/terminals', json=dict(argv=['true'], path='')).json()
+                assert empty_p['path'] is None
+                _exited(http, empty_p['name'])
+                for bad in ('/proj/d.ipynb', './proj/d.ipynb', '../escape'):
+                    assert http.post('/api/terminals', json=dict(path=bad, cwd='proj')).status_code == 400
+                    assert http.get('/api/terminals', params=dict(path=bad)).status_code == 400
+            finally: http.delete(f"/api/terminals/{bound['name']}")
         finally:
             http.delete(f"/api/terminals/{a['name']}")
             for m in free: http.delete(f"/api/terminals/{m['name']}")

@@ -45,16 +45,29 @@ impl<S: Clone + Send + Sync + 'static> RouteSet<S> {
 /// A module's `routes()` from its route table, returning a `RouteSet` carrying both the router and OpenAPI metadata. Methods are axum's routing fn names. `pub` marks a public route, which the served spec lists. A route may declare its request and response types: `pub get "/x" => handler query(XQ) body(XBody) ret(XModel)`.
 #[macro_export]
 macro_rules! routes {
+    (@set $($v:vis $m:ident $p:literal => ($hf:expr, $h:ident) $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {
+        $crate::openapi::RouteSet {
+            router: $crate::__axum::Router::new()$(.route($p, $crate::__axum::routing::$m($hf)))*,
+            routes: vec![$($crate::openapi::Route {
+                method: stringify!($m), path: $p, handler: concat!(module_path!(), "::", stringify!($h)),
+                public: !stringify!($v).is_empty(),
+                query: $crate::opt_schema!($($q)?), body: $crate::opt_schema!($($b)?), ret: $crate::opt_schema!($($r)?),
+            }),*],
+        }
+    };
+    (<$s:ident : $bound:path>; $($v:vis $m:ident $p:literal => $h:ident $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {
+        pub fn routes<$s: $bound>() -> $crate::openapi::RouteSet<$s> {
+            $crate::routes!(@set $($v $m $p => ($h::<$s>, $h) $(query($q))? $(body($b))? $(ret($r))?),*)
+        }
+    };
+    (<$s:ident>; $($v:vis $m:ident $p:literal => $h:ident $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {
+        pub fn routes<$s: Clone + Send + Sync + 'static>() -> $crate::openapi::RouteSet<$s> {
+            $crate::routes!(@set $($v $m $p => ($h, $h) $(query($q))? $(body($b))? $(ret($r))?),*)
+        }
+    };
     ($state:ty; $($v:vis $m:ident $p:literal => $h:ident $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {
         pub fn routes() -> $crate::openapi::RouteSet<$state> {
-            $crate::openapi::RouteSet {
-                router: $crate::__axum::Router::new()$(.route($p, $crate::__axum::routing::$m($h)))*,
-                routes: vec![$($crate::openapi::Route {
-                    method: stringify!($m), path: $p, handler: concat!(module_path!(), "::", stringify!($h)),
-                    public: !stringify!($v).is_empty(),
-                    query: $crate::opt_schema!($($q)?), body: $crate::opt_schema!($($b)?), ret: $crate::opt_schema!($($r)?),
-                }),*],
-            }
+            $crate::routes!(@set $($v $m $p => ($h, $h) $(query($q))? $(body($b))? $(ret($r))?),*)
         }
     };
     ($($v:vis $m:ident $p:literal => $h:ident $(query($q:ty))? $(body($b:ty))? $(ret($r:ty))?),* $(,)?) => {

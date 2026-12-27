@@ -47,26 +47,8 @@ pub async fn get_spec(UrlPath(name): UrlPath<String>) -> Reply<Json<KernelSpec>>
     specs().await.remove(&name).map(|s| Json(s.into())).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such kernelspec"))
 }
 
-pub fn routes<S: Clone + Send + Sync + 'static>() -> crate::openapi::RouteSet<S> {
-    crate::openapi::RouteSet {
-        router: axum::Router::new().route("/api/kernelspecs", axum::routing::get(list_specs)).route("/api/kernelspecs/{name}", axum::routing::get(get_spec)),
-        routes: vec![
-            crate::openapi::Route {
-                method: "get",
-                path: "/api/kernelspecs",
-                handler: concat!(module_path!(), "::list_specs"),
-                public: true,
-                query: None,
-                body: None,
-                ret: Some(crate::openapi::schema_of::<KernelSpecs>),
-            }, crate::openapi::Route {
-                method: "get",
-                path: "/api/kernelspecs/{name}",
-                handler: concat!(module_path!(), "::get_spec"),
-                public: true,
-                query: None,
-                body: None,
-                ret: Some(crate::openapi::schema_of::<KernelSpec>),
-            },
-        ] }
+crate::routes! {
+    <S>;
+    pub get "/api/kernelspecs" => list_specs ret(KernelSpecs),
+    pub get "/api/kernelspecs/{name}" => get_spec ret(KernelSpec),
 }

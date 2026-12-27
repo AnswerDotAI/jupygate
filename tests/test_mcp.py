@@ -64,7 +64,9 @@ async def test_mcp_session_story(gateway):
         assert [t['name'] for t in listed['tools']] == ['list_kernels', 'create', 'use_kernel', 'delete_kernel', 'exec', 'restart', 'interrupt']
         create_props = next(t for t in listed['tools'] if t['name'] == 'create')['inputSchema']['properties']
         exec_props = next(t for t in listed['tools'] if t['name'] == 'exec')['inputSchema']['properties']
-        assert 'dlgname' not in create_props and 'dlgname' not in exec_props
+        assert 'cwd' in create_props and 'dlgname' not in create_props and 'dlgname' not in exec_props
+        bad_args = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name='list_kernels', arguments='bad'))
+        assert s1.post(bad_args).json()['error']['code'] == -32602
 
         created = s1.call('create', kernel='py')
         assert created.startswith('created kernel ')
@@ -241,7 +243,7 @@ async def test_mcp_cancellation_and_interrupt(gateway):
 
 
 def test_mcp_cwd_override(gateway, tmp_path):
-    "An unlisted `cwd` argument overrides the session default `cwd` for kernels created by that call and survives restart, without altering session defaults."
+    "A `cwd` argument overrides the session default `cwd` for kernels created by that call and survives restart, without altering session defaults."
     d_default = (tmp_path / 'default').resolve()
     d_create = (tmp_path / 'create').resolve()
     d_other = (tmp_path / 'other').resolve()
