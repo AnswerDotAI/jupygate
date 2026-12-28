@@ -42,6 +42,12 @@ pub fn canonical_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
+/// Where `path` is after `old` was renamed to `new`: `None` unless `path` is `old` or inside it.
+pub fn moved(path: &str, old: &str, new: &str) -> Option<String> {
+    let rest = Path::new(path).strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() { new.into() } else { Path::new(new).join(rest).to_string_lossy().into_owned() })
+}
+
 /// The working directory for a process with this binding: explicit `cwd`, else a `.ipynb` binding's parent folder, else `binding` itself if it is a directory (walking up to the nearest existing directory under `root`, matching Jupyter's `cwd_for_path`), else none. Relative directories use the served root.
 pub fn process_cwd(root: &Path, cwd: Option<&str>, binding: Option<&str>) -> std::io::Result<Option<PathBuf>> {
     if let Some(cwd) = cwd {

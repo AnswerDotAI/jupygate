@@ -18,7 +18,7 @@ pub struct TermModel { pub name: String, pub path: Option<String>, pub alive: bo
 
 /// One pty session: the core's change hook wakes a tokio `watch` channel, which is the whole asyncio bridge - no event loop machinery crosses the thread boundary.
 pub struct TermSession {
-    name: String, core: PtyCore, pub path: Option<String>, changed: watch::Sender<()>,
+    name: String, core: PtyCore, path: Mutex<Option<String>>, changed: watch::Sender<()>,
     /// How many websocket clients are attached
     attached: AtomicUsize,
 }
@@ -28,15 +28,17 @@ impl TermSession {
         let (tx, _) = watch::channel(());
         let hook = tx.clone();
         core.set_callback(Arc::new(move || { let _ = hook.send(()); }));
-        Arc::new(TermSession { name: name.into(), core, path, changed: tx, attached: AtomicUsize::new(0) })
+        Arc::new(TermSession { name: name.into(), core, path: Mutex::new(path), changed: tx, attached: AtomicUsize::new(0) })
     }
 
     fn subscribe(&self) -> watch::Receiver<()> { self.changed.subscribe() }
+    /// The path the terminal is bound to, which follows renames
+    pub fn path(&self) -> Option<String> { self.path.lock().unwrap().clone() }
     pub fn attached(&self) -> usize { self.attached.load(Ordering::Relaxed) }
     pub fn last_activity(&self) -> f64 { self.core.last_activity() }
 
     fn model(&self) -> TermModel {
-        TermModel { name: self.name.clone(), path: self.path.clone(), alive: self.core.alive(),
+        TermModel { name: self.name.clone(), path: self.path(), alive: self.core.alive(),
             last_activity: crate::contents::rfc3339_secs(self.core.last_activity()) }
     }
 
@@ -93,7 +95,7 @@ impl Terminals {
         let (name, path) = (body.name.take(), body.path.take().filter(|p| !p.is_empty()));
         self.check_path(path.as_deref())?;
         let mut terms = self.lock_live();
-        if let Some(p) = path.as_deref() && let Some(t) = terms.values().find(|t| t.path.as_deref() == Some(p)) { return Ok(t.clone()); }
+        if let Some(p) = path.as_deref() && let Some(t) = terms.values().find(|t| t.path().as_deref() == Some(p)) { return Ok(t.clone()); }
         if let Some(n) = name.as_deref() && let Some(t) = terms.get(n) { return Ok(t.clone()); }
         backend.prepare_term_env(&mut body.env, &mut body.appendenv).map_err(start_failed)?;
         self.spawn_locked(&mut terms, name, path, body).map_err(start_failed)
@@ -103,15 +105,23 @@ impl Terminals {
     pub fn any_alive(&self, pred: impl Fn(&TermSession) -> bool) -> bool { self.lock_live().values().any(|t| pred(t)) }
 
     fn models(&self, path: Option<&str>) -> Vec<TermModel> {
-        self.lock_live().values().filter(|t| path.is_none_or(|p| t.path.as_deref() == Some(p))).map(|t| t.model()).collect()
+        self.lock_live().values().filter(|t| path.is_none_or(|p| t.path().as_deref() == Some(p))).map(|t| t.model()).collect()
     }
 
     async fn delete(&self, name: &str) -> bool { self.delete_matching(|t| t.name == name).await > 0 }
 
+    /// Rebind terminals after a file or folder was renamed. Their processes keep running.
+    pub fn rename(&self, old: &str, new: &str) {
+        for t in self.lock_live().values() {
+            let mut path = t.path.lock().unwrap();
+            if let Some(to) = path.as_deref().and_then(|p| paths::moved(p, old, new)) { *path = Some(to); }
+        }
+    }
+
     /// Stop every terminal bound to `prefix` or a path under it.
     pub async fn delete_bound(&self, prefix: &str) -> usize {
         if prefix.is_empty() { return 0; }
-        self.delete_matching(|t| t.path.as_deref().is_some_and(|p| std::path::Path::new(p).starts_with(prefix))).await
+        self.delete_matching(|t| t.path().is_some_and(|p| std::path::Path::new(&p).starts_with(prefix))).await
     }
 
     pub async fn delete_matching(&self, pred: impl Fn(&TermSession) -> bool) -> usize {
