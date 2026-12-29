@@ -33,7 +33,9 @@ fn die<T>(msg: impl std::fmt::Display) -> T {
 #[derive(Default)]
 struct ServerOpts {
     host: Option<String>, port: Option<u16>, port_file: Option<PathBuf>, unix_socket: Option<PathBuf>, token: Option<String>, token_file: Option<String>,
-    trust_loopback: bool, tls: bool, root: PathBuf, cull_idle: f64, exit_with_parent: bool, bootstrap: BootstrapOpts
+    trust_loopback: bool,
+    /// Built-in self-signed HTTPS/WSS (`--tls`): required by remote `jupygate` and `rustygate` deployments directly without assuming a reverse proxy.
+    tls: bool, root: PathBuf, cull_idle: f64, exit_with_parent: bool, bootstrap: BootstrapOpts,
 }
 
 enum Listener { Tcp(std::net::TcpListener), Unix(std::os::unix::net::UnixListener, PathBuf) }
@@ -92,7 +94,9 @@ impl ServerOpts {
 pub struct Server { spec: EnvSpec, opts: ServerOpts, token: Option<String> }
 
 /// Bound listener and runtime server configuration passed to the gateway body inside `Server::run`.
-pub struct ServerCtx { pub root: PathBuf, listener: Listener, host: String, tls: bool, cull_idle: f64, exit_with_parent: bool, auth: AuthConfig }
+pub struct ServerCtx {
+    pub root: PathBuf, listener: Listener, host: String, tls: bool, cull_idle: f64, exit_with_parent: bool, token: Option<String>, trust_loopback: bool
+}
 
 impl Server {
     /// Parse CLI arguments, handling `service` and `setup` subcommands immediately, load the auth token, and resolve `--root`.
@@ -120,12 +124,12 @@ impl Server {
     /// Must be called while the process is still single-threaded (`bootstrap::init_cli` updates process environment variables).
     pub fn run<Fut: Future<Output = ()>>(self, body: impl FnOnce(ServerCtx) -> Fut) {
         // Safety: caller invokes run() single-threaded, before Tokio starts worker threads below.
-        unsafe { bootstrap::init_cli(&self.spec, &self.opts.bootstrap); }
+        unsafe { bootstrap::init_cli(&self.spec, &self.opts.bootstrap) }.unwrap_or_else(die);
         let (listener, self_url) = self.opts.bind().unwrap_or_else(|e| die(format!("bind failed: {e}")));
         crate::SELF_URL.set(self_url).expect("set once");
         let host = self.opts.host().to_string();
         let ServerOpts { tls, root, cull_idle, exit_with_parent, trust_loopback, .. } = self.opts;
-        let ctx = ServerCtx { root, listener, host, tls, cull_idle, exit_with_parent, auth: AuthConfig { token: self.token, trust_loopback } };
+        let ctx = ServerCtx { root, listener, host, tls, cull_idle, exit_with_parent, token: self.token, trust_loopback };
         tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(async move { body(ctx).await });
     }
 }
@@ -145,7 +149,10 @@ impl ServerCtx {
             shutdown_signal(exit_with_parent).await;
             sig_app.mcp().cancel_all();
         };
-        let router = routes.layer(DefaultBodyLimit::disable()).layer(axum::middleware::from_fn_with_state(Arc::new(self.auth), auth_mw));
+        let mut router = routes.layer(DefaultBodyLimit::disable());
+        if let Some(token) = self.token && !(self.trust_loopback && matches!(self.listener, Listener::Unix(..))) {
+            router = router.layer(axum::middleware::from_fn_with_state(Arc::new(AuthConfig { token, trust_loopback: self.trust_loopback }), auth_mw));
+        }
         serve_router(self.listener, self.tls, &self.host, router, signal).await;
         cull.abort();
     }
@@ -163,15 +170,12 @@ fn load_token(token: Option<&str>, token_file: Option<&str>) -> Result<Option<St
     if std::env::var_os("JUPYGATE_TOKEN").is_some() {
         return Err("JUPYGATE_TOKEN is no longer supported; pass --token-file PATH (or --token T) instead and unset JUPYGATE_TOKEN".into());
     }
-    match token_file {
-        Some(path) => {
-            let value = fs::read_to_string(path).map_err(|e| format!("cannot read token file {path}: {e}"))?;
-            let value = value.trim_end_matches(&['\r', '\n'][..]);
-            if value.is_empty() { return Err(format!("token file {path} is empty")); }
-            Ok(Some(value.to_string()))
-        }
-        None => Ok(token.map(String::from)),
-    }
+    let raw = match (token_file, token) {
+        (Some(path), _) => fs::read_to_string(path).map_err(|e| format!("cannot read token file {path}: {e}"))?.trim_end_matches(&['\r', '\n'][..]).to_string(),
+        (None, Some(t)) => t.to_string(), (None, None) => return Ok(None)
+    };
+    if raw.trim().is_empty() { return Err(token_file.map_or_else(|| "--token is empty".into(), |p| format!("token file {p} is empty"))); }
+    Ok(Some(raw))
 }
 
 fn is_loopback(ip: IpAddr) -> bool { ip.is_loopback() || matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())) }
@@ -183,30 +187,19 @@ pub fn origin_ok(headers: &axum::http::HeaderMap) -> bool {
     matches!(scheme, "http" | "https") && rest.split('/').next().is_some_and(|authority| authority.eq_ignore_ascii_case(host))
 }
 
-fn authorized(token: Option<&str>, trust_loopback: bool, is_local: bool, authorization: &str, query: &str) -> bool {
-    if trust_loopback && is_local { return true; }
-    match token {
-        None => true,
-        Some(t) => {
-            let hdr_ok = authorization.split_once(' ').is_some_and(|(scheme, credential)| {
-                (scheme.eq_ignore_ascii_case("token") || scheme.eq_ignore_ascii_case("bearer")) && credential.trim_start() == t
-            });
-            hdr_ok || query.split('&').any(|kv| kv == format!("token={t}"))
-        }
-    }
+fn authorized(token: &str, authorization: &str, query: &str) -> bool {
+    let hdr_ok = authorization.split_once(' ').is_some_and(|(scheme, credential)| {
+        (scheme.eq_ignore_ascii_case("token") || scheme.eq_ignore_ascii_case("bearer")) && credential.trim_start() == token
+    });
+    hdr_ok || query.split('&').any(|kv| kv == format!("token={token}"))
 }
 
-struct AuthConfig { token: Option<String>, trust_loopback: bool }
-
-#[derive(Clone, Copy)]
-struct UnixPeer;
+struct AuthConfig { token: String, trust_loopback: bool }
 
 async fn auth_mw(State(auth): State<Arc<AuthConfig>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let is_local = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| req.extensions().get::<UnixPeer>().is_some(), |c| is_loopback(c.0.ip()));
+    let trusted = auth.trust_loopback && req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| is_loopback(c.0.ip()));
     let authorization = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !authorized(auth.token.as_deref(), auth.trust_loopback, is_local, authorization, req.uri().query().unwrap_or("")) {
-        return err(StatusCode::FORBIDDEN, "forbidden");
-    }
+    if !trusted && !authorized(&auth.token, authorization, req.uri().query().unwrap_or("")) { return err(StatusCode::FORBIDDEN, "forbidden"); }
     next.run(req).await
 }
 
@@ -271,7 +264,7 @@ async fn serve_router(listener: Listener, tls: bool, host: &str, router: Router,
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let ul = tokio::net::UnixListener::from_std(std_listener).expect("unix listener");
             let mut srv = tokio::spawn(async move {
-                axum::serve(ul, router.layer(axum::Extension(UnixPeer))).with_graceful_shutdown(async { let _ = rx.await; }).await.expect("server failed");
+                axum::serve(ul, router).with_graceful_shutdown(async { let _ = rx.await; }).await.expect("server failed");
             });
             signal.await;
             if id.is_some() && fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino())) == id { let _ = fs::remove_file(&path); }

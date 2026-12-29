@@ -1,5 +1,5 @@
 "Shared client helpers for the gateway suite; ws timeouts are tight so a stalled open fails loudly and a stalled close costs 2s."
-import time, httpx
+import asyncio, json, sys, time, httpx
 from contextlib import asynccontextmanager
 from websockets.sync.client import connect as ws_connect
 from jupywire.session import from_frame
@@ -38,3 +38,14 @@ def _new_kernel(base):
 async def client(base, kid=None, **kw):
     "A jupyasyncclient client on kernel `kid`, or on a new kernel created with `kw`, whose requests and queue waits time out after `timeout` seconds."
     async with await JupyAsyncKernelClient.connect(base, kernel=kid, default_timeout=timeout, **kw) as kc: yield kc
+
+
+@asynccontextmanager
+async def gated_kernel(kernels_dir, name, module='ipymini'):
+    "Install a temporary kernelspec that pauses before kernel startup until the yielded connection closes."
+    started = asyncio.Future()
+    async with await asyncio.start_server(lambda r, w: started.set_result(w), '127.0.0.1', 0) as gate:
+        launch = f'import socket, runpy; socket.create_connection({gate.sockets[0].getsockname()}).recv(1); runpy.run_module({module!r}, run_name="__main__")'
+        (kernels_dir/name).mkdir(parents=True, exist_ok=True)
+        (kernels_dir/name/'kernel.json').write_text(json.dumps(dict(argv=[sys.executable, '-c', launch, '-f', '{connection_file}'], display_name=name, language='python')))
+        yield started

@@ -26,11 +26,10 @@ use api::{Body, Reply, bad_request};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Json;
-use gateway::{KernelBackend, KernelModel, Kernels, LaunchInput, no_kernel};
+use gateway::{CancellationToken, KernelBackend, KernelModel, Kernels, LaunchInput, no_kernel};
 use mcp::{Mcp, McpBackend};
 use serde_json::Value;
 use sessions::Sessions;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use term::Terminals;
@@ -74,7 +73,7 @@ impl KernelBackend for AppState {
 
 impl McpBackend for AppState {
     fn mcp(&self) -> &Mcp { &self.mcp }
-    async fn create_kernel(&self, input: LaunchInput) -> Reply<KernelModel> { self.kernels.launch(input, None).await }
+    async fn create_kernel(&self, input: LaunchInput, cancel: &CancellationToken) -> Reply<KernelModel> { self.kernels.launch(input, Some(cancel)).await }
 }
 
 impl term::TermBackend for AppState { fn terminals(&self) -> &Terminals { &self.terminals } }
@@ -82,16 +81,11 @@ impl term::TermBackend for AppState { fn terminals(&self) -> &Terminals { &self.
 async fn list_kernels(State(app): State<AppState>) -> Json<Vec<KernelModel>> { Json(app.mcp.kernel_models(&app.kernels).await) }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-struct CreateKernelBody {
-    name: Option<String>, path: Option<String>, argv: Option<Vec<String>>, env: Option<HashMap<String, String>>, appendenv: Option<HashMap<String, String>>,
-    cwd: Option<String>, cull_idle: Option<f64>
-}
+struct CreateKernelBody { #[serde(flatten)] launch: LaunchInput }
 
 async fn create_kernel(State(app): State<AppState>, Body(b): Body<CreateKernelBody>) -> Reply<(StatusCode, Json<KernelModel>)> {
-    if b.cull_idle.is_some_and(|s| !s.is_finite() || s < 0.0) { return Err(bad_request("cull_idle must be a non-negative number of seconds")); }
-    if let Some(p) = b.path.as_deref() { paths::canonical_rel(&app.root, p).map_err(bad_request)?; }
-    let input = LaunchInput { name: b.name, argv: b.argv, env: b.env, appendenv: b.appendenv, cwd: b.cwd, cull_idle: b.cull_idle, ..LaunchInput::default() };
-    Ok((StatusCode::CREATED, Json(app.kernels.launch(input, b.path).await?)))
+    if let Some(p) = b.launch.path.as_deref() { paths::canonical_rel(&app.root, p).map_err(bad_request)?; }
+    Ok((StatusCode::CREATED, Json(app.kernels.launch(b.launch, None).await?)))
 }
 
 crate::routes! {

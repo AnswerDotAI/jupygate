@@ -46,10 +46,7 @@ impl BootstrapOpts {
 
 pub(crate) fn env_path(k: &str) -> Option<PathBuf> { env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from) }
 
-pub(crate) fn venv_prefix(binary: &Path) -> Option<PathBuf> {
-    let prefix = binary.parent()?.parent()?;
-    prefix.join("pyvenv.cfg").is_file().then(|| prefix.to_path_buf())
-}
+fn venv_prefix(binary: &Path) -> Option<PathBuf> { let prefix = binary.parent()?.parent()?; prefix.join("pyvenv.cfg").is_file().then(|| prefix.to_path_buf()) }
 
 static MANAGED_SPEC_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -98,7 +95,7 @@ fn provision(spec: &EnvSpec, uv_bin: &Path, python: &Path, prefix: &Path, pins: 
     run(uv(uv_bin).args(["pip", "install", "--python"]).arg(python).args(["-r", "-"]), Some(&resolved))?;
     if py_spec(prefix).is_none() { return Err(format!("missing {DEFAULT} kernelspec under {}", prefix.display())); }
     let text = format!("{}{}\n{protected}", spec.owner(), resolved.trim_end());
-    fs::create_dir_all(pins.parent().unwrap()).and_then(|()| fs::write(pins, text)).map_err(|e| format!("cannot write {}: {e}", pins.display()))
+    crate::contents::atomic_write(pins, text.as_bytes()).map(|_| ()).map_err(|e| format!("cannot write {}: {e}", pins.display()))
 }
 
 fn prepare_system(spec: &EnvSpec, protect: &str) -> Result<PathBuf, String> {
@@ -117,7 +114,8 @@ fn lock_env(dir: &Path) -> Result<fs::File, String> {
     let parent = dir.parent().ok_or("managed venv cannot be the filesystem root")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let name = dir.file_name().ok_or("invalid environment directory")?.to_string_lossy();
-    let lock = fs::File::options().create(true).write(true).open(parent.join(format!("{name}.lock"))).map_err(|e| format!("cannot open env lock: {e}"))?;
+    let lock = fs::File::options().create(true).truncate(false).write(true).open(parent.join(format!("{name}.lock")))
+        .map_err(|e| format!("cannot open env lock: {e}"))?;
     lock.lock().map_err(|e| format!("cannot lock env: {e}"))?;
     Ok(lock)
 }
@@ -147,45 +145,51 @@ pub fn ensure_env(spec: &EnvSpec, dir: &Path, base: Option<&Path>, refresh: bool
         let bin = ensure_uv(uv_dir(spec).as_deref())?;
         if fresh {
             run(uv(&bin).args(["--python-preference", "system", "venv", "--system-site-packages", "--python", &spec.python()]).arg(dir), None)?;
-            fs::write(&pins, &owner).map_err(|e| e.to_string())?;
+            crate::contents::atomic_write(&pins, owner.as_bytes()).map_err(|e| e.to_string())?;
         }
         provision(spec, &bin, &python, dir, &pins, "")?;
     }
     Ok(pins)
 }
 
+pub(crate) fn join_paths_unique(front: impl IntoIterator<Item = PathBuf>) -> Result<std::ffi::OsString, env::JoinPathsError> {
+    let mut dirs = Vec::new();
+    let base = env::var_os("PATH");
+    for d in front.into_iter().chain(base.as_deref().into_iter().flat_map(env::split_paths)) {
+        if !d.as_os_str().is_empty() && !dirs.contains(&d) { dirs.push(d); }
+    }
+    env::join_paths(&dirs)
+}
+
 /// Activate the selected environment before workers start.
 ///
 /// # Safety
-/// Must only be called while the process is single-threaded.
-pub unsafe fn init_cli(spec: &EnvSpec, opts: &BootstrapOpts) {
-    if opts.myenv { return; }
+/// Must only be called while the process is still single-threaded.
+pub unsafe fn init_cli(spec: &EnvSpec, opts: &BootstrapOpts) -> Result<(), String> {
+    if opts.myenv { return Ok(()); }
     let explicit = opts.explicit_dir(spec).is_some() || opts.base.is_some();
-    if !explicit && (env_path("VIRTUAL_ENV").is_some() || env_path("CONDA_PREFIX").is_some()) { return; }
-    let dir = env::args_os().next().and_then(|a| kernmini::resolve_program(Path::new(&a))).and_then(|p| venv_prefix(&p));
-    let mut dirs = if let Some(v) = dir.filter(|_| !explicit) { unsafe { env::set_var("VIRTUAL_ENV", &v); } vec![v.join("bin")] } else {
+    if !explicit && (env_path("VIRTUAL_ENV").is_some() || env_path("CONDA_PREFIX").is_some()) { return Ok(()); }
+    let resolved = (!explicit).then(|| env::args_os().next().and_then(|a| kernmini::resolve_program(Path::new(&a))).and_then(|p| venv_prefix(&p))).flatten();
+    let (dir, pins, uv) = if let Some(v) = resolved { (v, None, None) } else {
         let (dir, pins) = match opts.target(spec).and_then(|d| ensure_env(spec, &d, opts.base.as_deref(), false).map(|pins| (d, pins))) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{}: Python setup failed: {e}", spec.name);
-                if explicit { std::process::exit(2); }
-                return;
-            }
+            Ok(v) => v, Err(e) if explicit => return Err(format!("{}: Python setup failed: {e}", spec.name)),
+            Err(e) => { eprintln!("{}: Python setup failed: {e}", spec.name); return Ok(()); }
         };
-        let mut dirs = vec![dir.join("bin")];
-        if opts.base.is_none() && let Some(d) = uv_dir(spec) { dirs.push(d); }
         let _ = MANAGED_SPEC_DIR.set(opts.base.clone().unwrap_or_else(|| dir.clone()));
-        unsafe {
-            env::set_var("VIRTUAL_ENV", dir);
-            env::set_var("PIP_CONSTRAINT", &pins);
-            env::set_var("UV_CONSTRAINT", &pins);
-            env::set_var("PYTHONNOUSERSITE", "1");
+        (dir, Some(pins), opts.base.is_none().then(|| uv_dir(spec)).flatten())
+    };
+    let path = join_paths_unique([dir.join("bin")].into_iter().chain(uv)).expect("invalid virtual environment path");
+    unsafe {
+        env::set_var("VIRTUAL_ENV", &dir);
+        env::set_var("PATH", path);
+        if let Some(pins) = pins {
+            for (k, v) in [("PIP_CONSTRAINT", pins.as_os_str()), ("UV_CONSTRAINT", pins.as_os_str()), ("PYTHONNOUSERSITE", "1".as_ref())] {
+                env::set_var(k, v);
+            }
             env::remove_var("PIP_USER");
         }
-        dirs
-    };
-    if let Some(path) = env::var_os("PATH") { for d in env::split_paths(&path) { if !d.as_os_str().is_empty() && !dirs.contains(&d) { dirs.push(d); } } }
-    unsafe { env::set_var("PATH", env::join_paths(dirs).expect("invalid virtual environment path")); }
+    }
+    Ok(())
 }
 
 pub fn run_setup(spec: &EnvSpec, args: &[String]) -> Result<i32, String> {

@@ -6,10 +6,10 @@ use serde_json::json;
 async fn aborted_reply_and_state_transitions_reconcile() {
     let core = MuxCore::new("jupygate");
     let mut request = Msg::new(&core.session, "shell", "execute_request", json!({}));
-    let mut running = core.begin_collector(&mut request);
+    let running = core.begin_collector(&mut request);
     let mut reply = Msg::new(&core.session, "shell", "execute_reply", json!({"status": "aborted"}));
     reply.parent_header = request.header.clone();
-    core.deliver(reply);
+    core.deliver_reply(reply);
     core.publish(&request.header, "status", json!({"execution_state": "idle"}));
     assert_eq!(running.collect(|_| true).await.unwrap_err(), ExecError::Aborted);
 
@@ -21,7 +21,7 @@ async fn aborted_reply_and_state_transitions_reconcile() {
     // Transitioning to Dead clears active state, fails in-flight collectors with ExecError::Dead,
     // and rejects a late ChannelLost transition.
     let mut next = Msg::new(&core.session, "shell", "execute_request", json!({}));
-    let mut running2 = core.begin_collector(&mut next);
+    let running2 = core.begin_collector(&mut next);
     core.mark_busy(next.msg_id().into());
     assert!(core.is_running());
     assert!(core.transition(ChannelState::Dead));

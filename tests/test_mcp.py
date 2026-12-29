@@ -1,11 +1,11 @@
 "MCP's protocol and lifecycle stories: session-local selection, execution, kernel lifecycles, startup, and creation provenance."
-import ast, concurrent.futures, time
+import ast, asyncio, concurrent.futures, time
 from contextlib import closing
 
 import httpx
 from jupywire.route import JmsgQueues
 
-from helpers import client, _new_kernel
+from helpers import client, gated_kernel, _new_kernel
 
 _version = '2025-11-25'
 
@@ -202,8 +202,8 @@ def test_mcp_large_output(gateway):
         stream_out = s.exec("for i in range(4000): print(f'{i:04d} ' + 'y'*512)")
         assert stream_out.startswith('[') and 'bytes of output removed]' in stream_out and '3999 ' in stream_out and len(stream_out.encode()) <= (1<<20)
 
-async def test_mcp_cancellation_and_interrupt(gateway):
-    "Cancelling a queued request leaves the running cell alone. Cancelling the running request, or calling `interrupt`, stops its cell. The kernel keeps its state."
+async def test_mcp_cancellation_and_interrupt(gateway, kernels_dir):
+    "Cancelling a queued request leaves the running cell alone. Cancelling the running request, or calling `interrupt`, stops its cell. Cancelling `create` during boot returns promptly without leaking the kernel or changing session state."
     loop = 'import asyncio\nwhile True: await asyncio.sleep(0.02)'
     with closing(_Mcp(gateway)) as s:
         kid = s.call('create', kernel='py').split()[2]
@@ -239,6 +239,17 @@ async def test_mcp_cancellation_and_interrupt(gateway):
                 assert s.post(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='behind-ws'))).status_code == 202
                 assert queued_ws.result(timeout=5).status_code == 202
                 await iopub.jmsg_for('status', pred=lambda m: m['parent_header'].get('msg_id') == ws_mid and m['content'].get('execution_state') == 'idle', queue='iopub')
+                # Cancelling MCP `create` during kernel boot returns promptly without leaking the kernel or changing session state.
+                async with gated_kernel(kernels_dir, 'gated_mcp') as boot_started:
+                    before = _kernels(gateway)
+                    boot = pool.submit(s.post, dict(req, id='boot', params=dict(name='create', arguments=dict(kernel='gated_mcp'))))
+                    hold = await asyncio.wait_for(boot_started, 10)
+                    try:
+                        assert s.post(dict(cancel, params=dict(requestId='boot'))).status_code == 202
+                        assert boot.result(timeout=5).status_code == 202
+                    finally: hold.close()
+                    assert _kernels(gateway) == before
+                    assert any(l.startswith(kid) and l.endswith('<- current') for l in s.call('list_kernels').splitlines())
         assert s.exec('(ws_done, saved)') == '(99, 42)'
 
 

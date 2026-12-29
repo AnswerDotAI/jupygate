@@ -13,6 +13,8 @@ def test_utf8_and_framing(gateway):
             'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
             'Sec-WebSocket-Version': '13'}).status_code == 403
         assert '€\ufffd\ufffdA\x1b]x' in _terminal(gateway, model['name'])
+        big = http.post('/api/terminals', json=dict(argv=['sh', '-c', 'stty -echo; sleep 0.05; head -c 16384 | wc -c'])).json()
+        assert '16384' in _terminal(gateway, big['name'], ('a'*63 + '\n')*256)
 
 
 def _terminal(gateway, name, command='', expected=None, size=None):

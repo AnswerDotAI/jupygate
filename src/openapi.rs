@@ -27,17 +27,10 @@ pub fn schema_of<T: schemars::JsonSchema>(g: &mut SchemaGenerator) -> Schema { g
 /// A router together with the route metadata declared alongside it.
 pub struct RouteSet<S> { pub router: axum::Router<S>, pub routes: Vec<Route> }
 
-impl<S: Clone + Send + Sync + 'static> Default for RouteSet<S> { fn default() -> Self { Self::new() } }
-
 impl<S: Clone + Send + Sync + 'static> RouteSet<S> {
-    pub fn new() -> Self { Self { router: axum::Router::new(), routes: Vec::new() } }
-
     pub fn merge(mut self, other: RouteSet<S>) -> Self {
         self.router = self.router.merge(other.router);
-        for r in other.routes {
-            assert!(!self.routes.iter().any(|x| x.method == r.method && x.path == r.path), "duplicate route: {} {}", r.method, r.path);
-            self.routes.push(r);
-        }
+        self.routes.extend(other.routes);
         self
     }
 }
