@@ -16,36 +16,81 @@ use tokio::sync::watch;
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct TermModel { pub name: String, pub path: Option<String>, pub alive: bool, pub last_activity: String }
 
-/// One pty session: the core's change hook wakes a tokio `watch` channel, which is the whole asyncio bridge - no event loop machinery crosses the thread boundary.
+/// Async Tokio bridge over a `PtyCore`: wires its change hook once to a `watch` channel.
+#[derive(Clone)]
+pub struct PtyWatch { pub core: Arc<PtyCore>, changed: watch::Sender<()>, write_lock: Arc<tokio::sync::Mutex<()>> }
+
+impl PtyWatch {
+    pub fn new(core: PtyCore) -> Self {
+        let (changed, _) = watch::channel(());
+        let hook = changed.clone();
+        core.set_callback(Arc::new(move || { let _ = hook.send(()); }));
+        Self { core: Arc::new(core), changed, write_lock: Arc::new(tokio::sync::Mutex::new(())) }
+    }
+
+    pub fn reader(&self) -> PtyReader { PtyReader { core: self.core.clone(), rx: self.changed.subscribe(), off: self.core.start() } }
+
+    /// Wait until the pty exits and is reaped.
+    pub async fn wait_exit(&self) {
+        let mut rx = self.changed.subscribe();
+        loop { rx.mark_unchanged(); if !self.core.alive() || rx.changed().await.is_err() { return; } }
+    }
+
+    /// Write `data` to the pty master on Tokio's blocking pool, serialized across concurrent writers so large writes cannot interleave or stall worker threads.
+    pub async fn write(&self, data: impl Into<Vec<u8>>) -> std::io::Result<()> {
+        let guard = self.write_lock.clone().lock_owned().await;
+        let (core, data) = (self.core.clone(), data.into());
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            core.write(&data)
+        }).await.map_err(std::io::Error::other)?
+    }
+}
+
+/// Async cursor over a `PtyWatch`'s output ring.
+pub struct PtyReader { core: Arc<PtyCore>, rx: watch::Receiver<()>, off: u64 }
+
+impl PtyReader {
+    /// Wait for the next output chunk or dropped-byte gap, or `None` once the pty has exited and all buffered bytes are read.
+    pub async fn next(&mut self) -> Option<(Vec<u8>, u64)> {
+        loop {
+            self.rx.mark_unchanged();
+            let (data, new_off, dropped, alive) = self.core.read_from(self.off, None);
+            self.off = new_off;
+            if dropped > 0 || !data.is_empty() { return Some((data, dropped)); }
+            if !alive || self.rx.changed().await.is_err() { return None; }
+        }
+    }
+
+    pub fn exit_code(&self) -> Option<i32> { self.core.exit_code() }
+}
+
+/// One pty session backed by `PtyWatch`.
 pub struct TermSession {
-    name: String, core: PtyCore, path: Mutex<Option<String>>, changed: watch::Sender<()>,
+    name: String, pty: PtyWatch, path: Mutex<Option<String>>,
     /// How many websocket clients are attached
     attached: AtomicUsize,
 }
 
 impl TermSession {
     fn new(name: &str, core: PtyCore, path: Option<String>) -> Arc<TermSession> {
-        let (tx, _) = watch::channel(());
-        let hook = tx.clone();
-        core.set_callback(Arc::new(move || { let _ = hook.send(()); }));
-        Arc::new(TermSession { name: name.into(), core, path: Mutex::new(path), changed: tx, attached: AtomicUsize::new(0) })
+        Arc::new(TermSession { name: name.into(), pty: PtyWatch::new(core), path: Mutex::new(path), attached: AtomicUsize::new(0) })
     }
 
-    fn subscribe(&self) -> watch::Receiver<()> { self.changed.subscribe() }
     /// The path the terminal is bound to, which follows renames
     pub fn path(&self) -> Option<String> { self.path.lock().unwrap().clone() }
     pub fn attached(&self) -> usize { self.attached.load(Ordering::Relaxed) }
-    pub fn last_activity(&self) -> f64 { self.core.last_activity() }
+    pub fn last_activity(&self) -> f64 { self.pty.core.last_activity() }
 
     fn model(&self) -> TermModel {
-        TermModel { name: self.name.clone(), path: self.path(), alive: self.core.alive(),
-            last_activity: crate::contents::rfc3339_secs(self.core.last_activity()) }
+        TermModel { name: self.name.clone(), path: self.path(), alive: self.pty.core.alive(),
+            last_activity: crate::contents::rfc3339_secs(self.pty.core.last_activity()) }
     }
 
     /// Escalate SIGHUP/SIGCONT/SIGINT/SIGTERM, then SIGKILL if `force`; true once reaped (`!alive()`).
-    async fn terminate(self: &Arc<Self>, force: bool) -> bool {
-        let s = self.clone();
-        tokio::task::spawn_blocking(move || s.core.terminate(force)).await.unwrap_or(false)
+    async fn terminate(&self, force: bool) -> bool {
+        let core = self.pty.core.clone();
+        tokio::task::spawn_blocking(move || core.terminate(force)).await.unwrap_or(false)
     }
 }
 
@@ -73,18 +118,17 @@ impl Terminals {
         let core = PtyCore::spawn_opts(argv, options, body.rows.unwrap_or(24), body.cols.unwrap_or(80), 1_000_000, true)?;
         let t = TermSession::new(&name, core, path);
         terms.insert(name, t.clone());
-        let (registry, session) = (self.terms.clone(), t.clone());
-        let mut changed = t.subscribe();
+        let (registry, pty) = (self.terms.clone(), t.pty.clone());
         tokio::spawn(async move {
-            while session.core.alive() && changed.changed().await.is_ok() {}
-            registry.lock().unwrap().retain(|_, t| t.core.alive());
+            pty.wait_exit().await;
+            registry.lock().unwrap().retain(|_, t| t.pty.core.alive());
         });
         Ok(t)
     }
 
     fn lock_live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<TermSession>>> {
         let mut terms = self.terms.lock().unwrap();
-        terms.retain(|_, t| t.core.alive());
+        terms.retain(|_, t| t.pty.core.alive());
         terms
     }
 
@@ -209,24 +253,15 @@ async fn client_session(socket: WebSocket, t: Arc<TermSession>) {
     t.attached.fetch_add(1, Ordering::Relaxed);
     let _attached = AttachedGuard(&t);
     let pump = async {
-        let mut rx = t.subscribe();
-        let mut off = t.core.start();
+        let mut reader = t.pty.reader();
         let mut carry = Vec::new();
-        loop {
-            rx.mark_unchanged();
-            // Read `alive` before the ring: the reader marks the core dead only after its last append
-            let alive = t.core.alive();
-            let (data, new_off, dropped) = t.core.read_from(off, None);
-            off = new_off;
+        while let Some((data, dropped)) = reader.next().await {
             if dropped > 0 && (!send_stdout(&mut sink, &mut carry, &[], true).await || sink.send(text(json!(["gap", dropped]))).await.is_err()) { return; }
-            if !data.is_empty() { if !send_stdout(&mut sink, &mut carry, &data, false).await { return; } }
-            else if !alive {
-                let _ = send_stdout(&mut sink, &mut carry, &[], true).await;
-                let _ = sink.send(text(json!(["disconnect", 1, t.core.exit_code()]))).await;
-                let _ = sink.send(Message::Close(None)).await;
-                return;
-            } else { let _ = rx.changed().await; }
+            if !data.is_empty() && !send_stdout(&mut sink, &mut carry, &data, false).await { return; }
         }
+        let _ = send_stdout(&mut sink, &mut carry, &[], true).await;
+        let _ = sink.send(text(json!(["disconnect", 1, reader.exit_code()]))).await;
+        let _ = sink.send(Message::Close(None)).await;
     };
     let reader = async {
         while let Some(Ok(m)) = stream.next().await {
@@ -234,10 +269,10 @@ async fn client_session(socket: WebSocket, t: Arc<TermSession>) {
                 Message::Text(s) => {
                     let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&s) else { continue; };
                     match a.as_slice() {
-                        [Value::String(op), Value::String(d), ..] if op == "stdin" => { let _ = t.core.write(d.as_bytes()); }
+                        [Value::String(op), Value::String(d), ..] if op == "stdin" => { let _ = t.pty.write(d.as_bytes()).await; }
                         [Value::String(op), r, c, ..] if op == "set_size" => {
                             if let (Some(r), Some(c)) = (r.as_u64().and_then(|n| u16::try_from(n).ok()), c.as_u64().and_then(|n| u16::try_from(n).ok())) {
-                                let _ = t.core.resize(r, c);
+                                let _ = t.pty.core.resize(r, c);
                             }
                         }
                         _ => {}

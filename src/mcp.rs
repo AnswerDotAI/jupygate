@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::api::{Body, Reply};
+use crate::bootstrap::{env_path, join_paths_unique};
 use crate::gateway::{KernelBackend, KernelEntry, KernelModel, KernelPool, LaunchInput, ManagedKernel};
 use crate::kernelspec;
 use crate::server::origin_ok;
@@ -36,12 +37,9 @@ pub fn merge_caller_env(caller_env: Option<&HashMap<String, String>>) -> Option<
         ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(|k| caller.get(k)).filter(|v| !v.is_empty()).map(|v| env_bin_dir(Path::new(v))).collect();
     let mut out: HashMap<String, String> = caller.iter().filter(|(k, _)| !strip_caller_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     if let Some(caller_path) = caller.get("PATH") {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut push = |d: PathBuf| { if !d.as_os_str().is_empty() && !dirs.contains(&d) { dirs.push(d); } };
-        for k in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = env::var_os(k).filter(|v| !v.is_empty()) { push(env_bin_dir(Path::new(&p))); } }
-        for d in env::split_paths(caller_path) { if !caller_bins.contains(&d) { push(d); } }
-        if let Some(gw_path) = env::var_os("PATH") { for d in env::split_paths(&gw_path) { push(d); } }
-        if let Ok(joined) = env::join_paths(&dirs) { out.insert("PATH".into(), joined.to_string_lossy().into_owned()); }
+        let gw_bins = ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(env_path).map(|p| env_bin_dir(&p));
+        let front = gw_bins.chain(env::split_paths(caller_path).filter(|d| !caller_bins.contains(d)));
+        if let Ok(joined) = join_paths_unique(front) { out.insert("PATH".into(), joined.to_string_lossy().into_owned()); }
     }
     Some(out)
 }
@@ -49,7 +47,7 @@ pub fn merge_caller_env(caller_env: Option<&HashMap<String, String>>) -> Option<
 /// What the shared `/mcp` routes need from a gateway, `jupygate` or `rustygate`.
 pub trait McpBackend: KernelBackend {
     fn mcp(&self) -> &Mcp;
-    fn create_kernel(&self, input: LaunchInput) -> impl Future<Output = Reply<Self::Model>> + Send;
+    fn create_kernel(&self, input: LaunchInput, cancel: &CancellationToken) -> impl Future<Output = Reply<Self::Model>> + Send;
 }
 
 /// One client's session. `cancel` ends all its requests, and `inflight` holds a child token for each. `made` maps each kernel the session created to its autoclose setting.
@@ -228,17 +226,19 @@ impl Mcp {
         let cwd = arg(args, "cwd")?.filter(|c| !c.is_empty()).map(String::from).or_else(|| d.cwd.clone());
         let input = LaunchInput { name: Some(kernel.into()), cwd, appendenv: merge_caller_env(d.env.as_ref()),
             cull_idle: autoclose.then_some(d.cull_idle).flatten(), launcher: Some("mcp".into()), ..Default::default() };
-        let model = backend.create_kernel(input).await.map_err(|e| e.1)?;
+        let model = backend.create_kernel(input, cancel).await.map_err(|e| e.1)?;
         let m = model.borrow();
         let startup = match run_startup(backend, m, &d, cancel).await {
             Ok(output) => output, Err(e) => { backend.delete_kernel(&m.id).await; return Err(format!("{e}\nThe kernel was stopped.")); }
         };
-        // `DELETE /mcp` may have ended the session meanwhile.
+        // `DELETE /mcp` or `notifications/cancelled` may have ended the session or request meanwhile.
         let selected = self.session(sid, |s| {
+            if cancel.is_cancelled() { return false; }
             s.made.insert(m.id.clone(), autoclose);
             s.current = Some(m.id.clone());
+            true
         });
-        if selected.is_none() { if autoclose { backend.delete_kernel(&m.id).await; } return Err("MCP session ended".into()); }
+        if selected != Some(true) { backend.delete_kernel(&m.id).await; return Err("request cancelled".into()); }
         Ok(started_result(kernel_reply("created", m), startup))
     }
 
@@ -304,9 +304,7 @@ impl Mcp {
             let defaults = match serde_json::from_value::<Option<Defaults>>(params["jupygate"].clone()) {
                 Ok(d) => d.unwrap_or_default(), Err(e) => return refuse(StatusCode::OK, id, -32602, &format!("invalid params.jupygate: {e}"))
             };
-            if defaults.cull_idle.is_some_and(|s| !s.is_finite() || s < 0.0) {
-                return refuse(StatusCode::OK, id, -32602, "cull_idle must be a non-negative number of seconds");
-            }
+            if let Err(msg) = crate::gateway::validate_cull_idle(defaults.cull_idle) { return refuse(StatusCode::OK, id, -32602, msg); }
             let protocol = PROTOCOLS.into_iter().find(|p| params["protocolVersion"] == *p).unwrap_or(PROTOCOLS[0]);
             let sid = self.initialize_session(sid, protocol, defaults);
             let result = json!({

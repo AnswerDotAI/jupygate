@@ -57,6 +57,11 @@ def test_port_file(tmp_path):
     bad = subprocess.run(['jupygate', '--port', '0', '--root', str(tmp_path)],
         env={**os.environ, 'JUPYGATE_TOKEN': 'retired'}, capture_output=True, text=True, timeout=10)
     assert bad.returncode != 0 and '--token-file' in bad.stderr
+    empty_tok = tmp_path/'empty_tok'
+    empty_tok.write_text('   \n')
+    for extra in (['--token', ''], ['--token', '  '], ['--token-file', str(empty_tok)]):
+        r = subprocess.run(['jupygate', '--port', '0', '--root', str(tmp_path), *extra], capture_output=True, text=True, timeout=10)
+        assert r.returncode == 2 and 'empty' in r.stderr
 
 
 def test_unix_socket(tmp_path):

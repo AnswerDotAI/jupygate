@@ -1,6 +1,6 @@
 "Wheel-level smoke and edge/security checks for /api/contents, /api/sessions, and directory-path kernel cwd (full stock parity lives in jupyasyncclient)."
-import asyncio, httpx, json, sys
-from helpers import client
+import asyncio, httpx
+from helpers import client, gated_kernel
 
 
 async def test_contents_sessions_edges_and_dir_cwd(gateway, files_root, kernels_dir):
@@ -40,13 +40,7 @@ async def test_contents_sessions_edges_and_dir_cwd(gateway, files_root, kernels_
         assert httpx.patch(f'{gateway}/api/sessions/{sid2}', json=dict(path='work/demo.ipynb'), timeout=10).status_code == 409
 
         # While a new kernel starts, rename the session and switch it to the existing directory kernel.
-        started = asyncio.Future()
-        async with await asyncio.start_server(lambda r,w: started.set_result(w), '127.0.0.1', 0) as gate:
-            address = gate.sockets[0].getsockname()
-            launch = f'import socket, runpy; socket.create_connection({address}).recv(1); runpy.run_module("ipykernel", run_name="__main__")'
-            spec = dict(argv=[sys.executable, '-c', launch, '-f', '{connection_file}'], display_name='Gated', language='python')
-            (kernels_dir/'gated').mkdir(parents=True)
-            (kernels_dir/'gated/kernel.json').write_text(json.dumps(spec))
+        async with gated_kernel(kernels_dir, 'gated', 'ipykernel') as started:
             async with httpx.AsyncClient(base_url=gateway, timeout=90) as http:
                 url = f'/api/sessions/{sid2}'
                 switch = asyncio.create_task(http.patch(url, json=dict(kernel=dict(name='gated'))))
@@ -55,8 +49,11 @@ async def test_contents_sessions_edges_and_dir_cwd(gateway, files_root, kernels_
                 hold.close()
                 moved.raise_for_status()
                 final = (await switch).raise_for_status().json()
-                assert final['path']=='work/moved.ipynb' and final['kernel']['name']=='gated'
+                assert final['path']=='work/moved.ipynb' and final['kernel']['name']=='gated' and final['kernel']['path']=='work/moved.ipynb'
                 assert (await http.get(f'/api/kernels/{dir_kid}')).status_code==404
+        renamed = httpx.patch(f'{gateway}/api/sessions/{sid1}', json=dict(path='work/renamed.ipynb'), timeout=10)
+        assert renamed.status_code == 200 and renamed.json()['kernel']['path'] == 'work/renamed.ipynb'
+        assert httpx.get(f'{gateway}/api/kernels/{kid1}', timeout=10).json()['path'] == 'work/renamed.ipynb'
         assert httpx.delete(f'{gateway}/api/sessions/{sid1}', timeout=30).status_code == 204
         assert httpx.get(f'{gateway}/api/kernels/{kid1}', timeout=10).status_code == 404
         sid1 = None

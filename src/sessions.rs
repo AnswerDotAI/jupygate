@@ -54,17 +54,12 @@ impl Sessions {
 #[derive(Deserialize, JsonSchema, Default)]
 struct KernelSpecRef { id: Option<String>, name: Option<String> }
 
-#[derive(Deserialize, JsonSchema)]
-struct LegacyNotebook { path: Option<String>, name: Option<String> }
-
 /// The body of a create or an update
 #[derive(Deserialize, JsonSchema)]
-struct SessionBody {
-    path: Option<String>, name: Option<String>, #[serde(rename = "type")] type_: Option<String>, kernel: Option<KernelSpecRef>, notebook: Option<LegacyNotebook>
-}
+struct SessionBody { path: Option<String>, name: Option<String>, #[serde(rename = "type")] type_: Option<String>, kernel: Option<KernelSpecRef> }
 
 async fn start_kernel_for(app: &AppState, name: Option<String>, path: &str) -> Reply<KernelModel> {
-    app.kernels.launch(LaunchInput { name, ..Default::default() }, Some(path.into())).await
+    app.kernels.launch(LaunchInput { name, path: Some(path.into()), ..Default::default() }, None).await
 }
 
 fn no_session() -> Fail { fail(StatusCode::NOT_FOUND, "no such session") }
@@ -78,9 +73,8 @@ fn check_path(app: &AppState, path: &str) -> Reply<String> {
 }
 
 async fn create_session(State(app): State<AppState>, Body(b): Body<SessionBody>) -> Reply {
-    let (path, type_) = match b.notebook { Some(nb) => (nb.name.or(nb.path).or(b.path), None), None => (b.path, b.type_) };
-    let path = check_path(&app, &path.ok_or_else(|| bad_request("Missing field in JSON data: path"))?)?;
-    let type_ = type_.unwrap_or_else(|| "notebook".into());
+    let path = check_path(&app, &b.path.ok_or_else(|| bad_request("Missing field in JSON data: path"))?)?;
+    let type_ = b.type_.unwrap_or_else(|| "notebook".into());
     let name = b.name.unwrap_or_else(|| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let kref = b.kernel.unwrap_or_default();
 
@@ -102,7 +96,7 @@ async fn get_session(State(app): State<AppState>, Path(sid): Path<String>) -> Re
 }
 
 async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Body(b): Body<SessionBody>) -> Reply<Json<SessionModel>> {
-    let path = b.notebook.and_then(|nb| nb.path).or(b.path).map(|p| check_path(&app, &p)).transpose()?;
+    let path = b.path.map(|p| check_path(&app, &p)).transpose()?;
     let check_conflict = |sessions: &HashMap<String, SessionRecord>| match &path {
         Some(p) if sessions.values().any(|r| r.id != sid && r.path == *p) => Err(fail(StatusCode::CONFLICT, format!("session already exists for {p:?}"))),
         _ => Ok(()),
@@ -122,15 +116,18 @@ async fn patch_session(State(app): State<AppState>, Path(sid): Path<String>, Bod
         let mut sessions = app.sessions.by_id.write().await;
         if let Err(e) = check_conflict(&sessions) { Err(e) }
         else if let Some(rec) = sessions.get_mut(&sid) {
-            if let Some(path) = path { rec.path = path; }
+            if let Some(p) = &path { rec.path.clone_from(p); }
             if let Some(name) = b.name { rec.name = name; }
             if let Some(type_) = b.type_ { rec.type_ = type_; }
-            Ok(kid.map(|kid| std::mem::replace(&mut rec.kernel_id, kid)).filter(|old| !sessions.values().any(|r| r.kernel_id == *old)))
+            let old_kid = kid.map(|kid| std::mem::replace(&mut rec.kernel_id, kid));
+            let active = (path.is_some() || old_kid.is_some()).then(|| (rec.kernel_id.clone(), rec.path.clone()));
+            let replaced = old_kid.filter(|old| !sessions.values().any(|r| r.kernel_id == *old));
+            if let Some((k, p)) = active.filter(|(k, _)| sessions.values().filter(|r| r.kernel_id == *k).count() == 1)
+                && let Some(gk) = app.kernels.get(&k).await { gk.entry.set_path(Some(p)); }
+            Ok(replaced)
         } else { Err(no_session()) }
     };
-    let replaced = match outcome {
-        Ok(replaced) => replaced, Err(e) => { if let Some(new_kid) = spawned { app.delete_kernel(&new_kid).await; } return Err(e); }
-    };
+    let replaced = match outcome { Ok(v) => v, Err(e) => { if let Some(new_kid) = spawned { app.delete_kernel(&new_kid).await; } return Err(e); } };
     if let Some(kid) = replaced { app.delete_kernel(&kid).await; }
     get_session(State(app), Path(sid)).await
 }

@@ -75,73 +75,34 @@ struct Clients { sockets: HashMap<u64, Arc<ClientQueue>>, by_session: HashMap<St
 impl Clients {
     fn displace(&mut self, conn_id: u64, pending_stdin: &Mutex<HashMap<String, VecDeque<Map<String, Value>>>>) {
         if let Some(old) = self.sockets.remove(&conn_id) { old.close(); }
-        if let Some(sid) = self.session_of.remove(&conn_id) {
-            if self.by_session.get(&sid) == Some(&conn_id) {
-                self.by_session.remove(&sid);
-                pending_stdin.lock().unwrap().remove(&sid);
-            }
+        if let Some(sid) = self.session_of.remove(&conn_id) && self.by_session.get(&sid) == Some(&conn_id) {
+            self.by_session.remove(&sid);
+            pending_stdin.lock().unwrap().remove(&sid);
         }
     }
 }
 
-/// A request in flight. Yields the request's iopub output and its `input_request`s until both its parented shell `execute_reply` and parented `idle` status arrive.
-pub struct Running {
-    pub msg_id: String, rx: mpsc::UnboundedReceiver<Result<Msg, ExecError>>, core: Arc<MuxCore>, session_id: String, idle: bool, replied: bool, done: bool
-}
+/// A request in flight, collecting its outputs until both its parented shell `execute_reply` and parented `idle` status arrive.
+pub struct Running { msg_id: String, rx: mpsc::UnboundedReceiver<Result<Msg, ExecError>>, core: Arc<MuxCore>, session_id: String }
 
 impl Drop for Running { fn drop(&mut self) { self.core.collectors.lock().unwrap().remove(&self.session_id); } }
 
 impl Running {
     pub fn session_id(&self) -> &str { &self.session_id }
 
-    /// The next output or `input_request`, `None` after completion, or `Err` on abort/failure.
-    pub async fn next(&mut self) -> Option<Result<Msg, ExecError>> {
-        while !self.done {
-            let msg = match self.rx.recv().await {
-                Some(Ok(msg)) => msg, Some(Err(e)) => { self.done = true; return Some(Err(e)); }
-                None => { self.done = true; return Some(Err(ExecError::ChannelLost("kernel channels closed during execution".into()))); }
-            };
-            let state = msg.content["execution_state"].as_str();
-            if msg.msg_type() == "status" {
-                match state {
-                    Some("dead") => { self.done = true; return Some(Err(ExecError::Dead)); }
-                    Some("restarting") => { self.done = true; return Some(Err(ExecError::Restarting)); } _ => {}
-                }
-            }
-            if msg.channel == "shell" {
-                if msg.msg_type() == "execute_reply" && msg.parent_id() == Some(&self.msg_id) {
-                    if msg.content["status"].as_str() == Some("aborted") { self.done = true; return Some(Err(ExecError::Aborted)); }
-                    self.replied = true;
-                    if self.idle { self.done = true; return None; }
-                }
-                continue;
-            }
-            if msg.channel == "iopub" && msg.parent_id() != Some(&self.msg_id) { continue; }
-            if msg.msg_type() == "status" { if state == Some("idle") { self.idle = true; if self.replied { self.done = true; return None; } } continue; }
-            return Some(Ok(msg));
-        }
-        None
-    }
-
     /// Collect the messages that `keep` accepts until execution completes. Text beyond the newest `nbmini::output::TEXT_MAX` bytes is dropped, and a message at the front says how much.
-    pub async fn collect(&mut self, mut keep: impl FnMut(&Msg) -> bool) -> Result<Vec<Msg>, ExecError> {
-        let mut out = Outputs::default();
-        while let Some(msg) = self.next().await { let msg = msg?; if keep(&msg) { out.push(msg); } }
-        if out.dropped > 0 || out.text > TEXT_MAX { out.trim(TEXT_MAX - 64); } // Room for the marker
-        if out.dropped > 0 {
-            let name = out.msgs.front().and_then(|m| m.content["name"].as_str()).unwrap_or("stdout");
-            let marker = json!({"name": name, "text": format!("[{} bytes of output removed]\n", out.dropped)});
-            out.msgs.push_front(self.core.iopub_msg(&Map::new(), "stream", marker));
+    pub async fn collect(mut self, mut keep: impl FnMut(&Msg) -> bool) -> Result<Vec<Msg>, ExecError> {
+        let (mut out, mut idle, mut replied) = (Outputs::default(), false, false);
+        while !(idle && replied) {
+            let msg = self.rx.recv().await.ok_or_else(|| ExecError::ChannelLost("kernel channels closed during execution".into()))??;
+            let ours = msg.parent_id() == Some(&self.msg_id);
+            match (msg.channel.as_str(), msg.msg_type()) {
+                ("iopub", "status") if ours && msg.content["execution_state"] == "idle" => idle = true,
+                ("shell", "execute_reply") if ours => { if msg.content["status"] == "aborted" { return Err(ExecError::Aborted); } else { replied = true; } }
+                ("shell", _) | (_, "status") => {} ("iopub", _) if !ours => {} _ if keep(&msg) => out.push(msg), _ => {}
+            }
         }
-        Ok(out.msgs.into())
-    }
-
-    /// Answer a pending `input_request` directly on `core`'s live channels.
-    pub async fn input_reply(&self, value: &str) -> Result<(), ExecError> {
-        let ch = self.core.channels().ok_or(ExecError::Dead)?;
-        let mut msg = Msg::new(&self.core.session, "stdin", "input_reply", json!({"value": value}));
-        msg.header.insert("session".into(), self.session_id.clone().into());
-        self.core.send(&ch, self.session_id(), &mut msg).await.map_err(ExecError::SendFailed)
+        Ok(out.finish(&self.core))
     }
 }
 
@@ -181,6 +142,16 @@ impl Outputs {
             self.text -= cut;
             self.dropped += cut;
         }
+    }
+
+    fn finish(mut self, core: &MuxCore) -> Vec<Msg> {
+        if self.dropped > 0 || self.text > TEXT_MAX { self.trim(TEXT_MAX - 64); } // Room for the marker
+        if self.dropped > 0 {
+            let name = self.msgs.front().and_then(|m| m.content["name"].as_str()).unwrap_or("stdout");
+            let marker = json!({"name": name, "text": format!("[{} bytes of output removed]\n", self.dropped)});
+            self.msgs.push_front(core.iopub_msg(&Map::new(), "stream", marker));
+        }
+        self.msgs.into()
     }
 }
 
@@ -303,14 +274,16 @@ impl MuxCore {
         self.pending_stdin.lock().unwrap().clear();
     }
 
-    /// Record `kernel_info_reply` and spawn one pump task per channel using `receive`.
-    pub fn start_pumps<F>(self: &Arc<Self>, ch: Arc<KernelChannels>, channels: Vec<ChannelRx>, info: Value, receive: F) where
-        F: Fn(&Arc<KernelChannels>, Msg) + Send + Sync + 'static {
+    /// Record `kernel_info_reply` and spawn one pump task per channel, routing IOPub messages to `on_iopub` and replies (`shell`/`control`/`stdin`) to `on_reply`.
+    pub fn start_pumps(
+        self: &Arc<Self>, channels: Vec<ChannelRx>, info: Value, on_iopub: impl Fn(Msg) + Send + Sync + 'static, on_reply: impl Fn(Msg) + Send + Sync + 'static
+    ) {
         self.set_info(info);
-        let receive = Arc::new(receive);
+        let on_iopub: Arc<dyn Fn(Msg) + Send + Sync> = Arc::new(on_iopub);
+        let on_reply: Arc<dyn Fn(Msg) + Send + Sync> = Arc::new(on_reply);
         for rx in channels {
-            let (core, ch, receive) = (self.clone(), ch.clone(), receive.clone());
-            self.spawn_task(async move { core.pump(rx, |msg| receive(&ch, msg)).await });
+            let (core, f) = (self.clone(), if rx.name == "iopub" { on_iopub.clone() } else { on_reply.clone() });
+            self.spawn_task(async move { core.pump(rx, |msg| f(msg)).await });
         }
     }
 
@@ -327,18 +300,21 @@ impl MuxCore {
         }
     }
 
-    /// Deliver an accepted kernel message. A notebook host calls this under its own lock after applying the output.
-    pub fn deliver(&self, msg: Msg) {
-        if msg.channel == "iopub" {
-            self.touch();
-            if msg.msg_type() == "status" {
-                match (msg.content["execution_state"].as_str(), msg.parent_id()) {
-                    (Some("busy"), Some(pid)) => self.mark_busy(pid.into()), (Some("idle"), Some(pid)) => self.mark_idle(pid),
-                    (Some("dead"), _) => { self.transition(ChannelState::Dead); } _ => {}
-                }
+    /// Deliver an accepted IOPub message. A notebook host calls this under its own lock after applying the output.
+    pub fn deliver_iopub(&self, msg: Msg) {
+        self.touch();
+        if msg.msg_type() == "status" {
+            match (msg.content["execution_state"].as_str(), msg.parent_id()) {
+                (Some("busy"), Some(pid)) => self.mark_busy(pid.into()), (Some("idle"), Some(pid)) => self.mark_idle(pid),
+                (Some("dead"), _) => { self.transition(ChannelState::Dead); } _ => {}
             }
-            self.relay_iopub(&msg);
-        } else if let Some(sid) = msg.parent_session().map(String::from) {
+        }
+        self.relay_iopub(&msg);
+    }
+
+    /// Deliver a reply message (`shell`, `control`, or `stdin`) to its originating session or collector.
+    pub fn deliver_reply(&self, msg: Msg) {
+        if let Some(sid) = msg.parent_session().map(String::from) {
             if msg.channel == "stdin" && msg.msg_type() == "input_request" { self.record_stdin(&sid, msg.header.clone()); }
             self.relay_reply(&sid, msg);
         }
@@ -394,7 +370,7 @@ impl MuxCore {
         let (tx, rx) = mpsc::unbounded_channel();
         self.collectors.lock().unwrap().insert(sid.clone(), tx);
         msg.header.insert("session".into(), sid.clone().into());
-        Running { msg_id: msg.msg_id().into(), rx, core: self.clone(), session_id: sid, idle: false, replied: false, done: false }
+        Running { msg_id: msg.msg_id().into(), rx, core: self.clone(), session_id: sid }
     }
 
     fn fail_collectors(&self, error: &ExecError) { for (_, tx) in self.collectors.lock().unwrap().drain() { let _ = tx.send(Err(error.clone())); } }
@@ -493,9 +469,10 @@ impl MuxCore {
         if msg.channel != "stdin" { return; }
         let mut map = self.pending_stdin.lock().unwrap();
         let Some(q) = map.get_mut(session_id) else { return; };
-        if msg.parent_header.is_empty() { if let Some(hdr) = q.pop_front() { msg.parent_header = hdr; } }
-        else if let Some(pid) = msg.parent_id() {
-            if let Some(pos) = q.iter().position(|h| h.get("msg_id").and_then(Value::as_str) == Some(pid)) { q.remove(pos); }
+        if msg.parent_header.is_empty() {
+            if let Some(hdr) = q.pop_front() { msg.parent_header = hdr; }
+        } else if let Some(pid) = msg.parent_id() && let Some(pos) = q.iter().position(|h| h.get("msg_id").and_then(Value::as_str) == Some(pid)) {
+            q.remove(pos);
         }
         if q.is_empty() { map.remove(session_id); }
     }

@@ -31,11 +31,18 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn no_kernel() -> Fail { fail(StatusCode::NOT_FOUND, "no such kernel") }
 
-/// Typed inputs to resolve a kernel launch recipe (shared by REST, MCP, and downstream hosts).
-#[derive(Clone, Default)]
+/// Validate a per-kernel `cull_idle` timeout: non-negative finite seconds (`0` disables per-kernel culling).
+pub fn validate_cull_idle(cull_idle: Option<f64>) -> Result<Option<f64>, &'static str> {
+    match cull_idle {
+        Some(s) if !s.is_finite() || s < 0.0 => Err("cull_idle must be a non-negative number of seconds"), Some(s) if s > 0.0 => Ok(Some(s)), _ => Ok(None)
+    }
+}
+
+// Typed inputs to resolve a kernel launch recipe (shared by REST, MCP, and downstream hosts).
+#[derive(Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct LaunchInput {
-    pub name: Option<String>, pub argv: Option<Vec<String>>, pub env: Option<HashMap<String, String>>, pub appendenv: Option<HashMap<String, String>>,
-    pub cwd: Option<String>, pub cull_idle: Option<f64>, pub launcher: Option<String>
+    pub name: Option<String>, pub path: Option<String>, pub argv: Option<Vec<String>>, pub env: Option<HashMap<String, String>>,
+    pub appendenv: Option<HashMap<String, String>>, pub cwd: Option<String>, pub cull_idle: Option<f64>, #[serde(skip)] pub launcher: Option<String>
 }
 
 /// Typed per-spawn inputs supplied by the host on initial start and every restart.
@@ -60,6 +67,7 @@ impl Launch {
     pub async fn resolve(input: LaunchInput) -> Reply<Self> { task::spawn_blocking(move || Self::from_input(input)).await? }
 
     fn from_input(input: LaunchInput) -> Reply<Self> {
+        let cull_idle = validate_cull_idle(input.cull_idle).map_err(bad_request)?;
         let (name, argv, ks_env, message_interrupt) = if let Some(argv) = input.argv {
             if let Some(name) = input.name { return Err(bad_request(format!("name={name} cannot be combined with argv"))); }
             (String::new(), argv, HashMap::new(), false)
@@ -71,7 +79,6 @@ impl Launch {
             (name, ks.argv(None), ks_env, ks.message_interrupt())
         };
         if argv.is_empty() { return Err(bad_request("kernel argv is empty")); }
-        let cull_idle = input.cull_idle.filter(|&s| s.is_finite() && s > 0.0);
         Ok(Self { name, argv, ks_env, env: input.env, appendenv: input.appendenv.unwrap_or_default(), cwd: input.cwd, message_interrupt, cull_idle,
             launcher: input.launcher })
     }
@@ -198,7 +205,8 @@ pub trait KernelEntry: Send + Sync + Sized + 'static {
     fn core(&self) -> &Arc<MuxCore>;
     fn path(&self) -> Option<String> { None }
     fn spawn_context(&self) -> std::io::Result<SpawnContext>;
-    fn on_message(self: &Arc<Self>, _ch: &Arc<KernelChannels>, msg: Msg) { self.core().deliver(msg); }
+    fn on_iopub(self: &Arc<Self>, msg: Msg) { self.core().deliver_iopub(msg); }
+    fn on_reply(self: &Arc<Self>, msg: Msg) { self.core().deliver_reply(msg); }
     fn init(self: &Arc<Self>, _ch: Arc<KernelChannels>) -> impl Future<Output = Result<(), String>> + Send { async { Ok(()) } }
     fn on_stop_channels(&self) {}
     fn on_close(self: &Arc<Self>) -> impl Future<Output = ()> + Send { async {} }
@@ -260,22 +268,28 @@ async fn connect_and_init<E: KernelEntry>(conn: &ConnectionInfo, username: &str,
     let ready = async {
         let (ch, rx, info) = KernelChannels::connect(conn, username).await?;
         entry.core().transition(ChannelState::Initializing(Some(ch.clone())));
-        let e = entry.clone();
-        entry.core().start_pumps(ch.clone(), rx, info, move |ch, msg| e.on_message(ch, msg));
+        let (iopub, reply) = (entry.clone(), entry.clone());
+        entry.core().start_pumps(rx, info, move |msg| iopub.on_iopub(msg), move |msg| reply.on_reply(msg));
         entry.init(ch.clone()).await?;
         Ok(ch)
     };
     time::timeout(START_TIMEOUT, ready).await.map_err(|_| "kernel startup timed out".to_string())?
 }
 
-/// Start one kernel process and connect its channels under `START_TIMEOUT`. `None` if `cancel` ended it. The process is stopped unless it's returned.
+/// Start one kernel process and connect its channels under `START_TIMEOUT`. `None` if `shutdown` or `cancel` ended it. The process is stopped unless it's returned.
 async fn bring_up<E: KernelEntry>(
-    root: &Path, username: &str, launch: &Launch, entry: &Arc<E>, cancel: &CancellationToken) -> Option<Result<(KernelProc, Arc<KernelChannels>), String>> {
+    root: &Path, username: &str, launch: &Launch, entry: &Arc<E>, shutdown: &CancellationToken, cancel: Option<&CancellationToken>
+) -> Option<Result<(KernelProc, Arc<KernelChannels>), String>> {
     let (entry_c, launch_c, root) = (entry.clone(), launch.clone(), root.to_path_buf());
     let spawn = task::spawn_blocking(move || launch_c.spawn_with(&root, &entry_c.core().kid, &entry_c.spawn_context()?));
     let proc_ = match spawn.await.expect("spawn task panicked") { Ok(p) => p, Err(e) => return Some(Err(e.to_string())) };
-    let error = match cancel.run_until_cancelled(connect_and_init(proc_.info(), username, entry)).await {
-        Some(Ok(ch)) => return Some(Ok((proc_, ch))), Some(Err(e)) => Some(e), None => None
+    let wait_cancel = async {
+        match cancel { Some(c) => tokio::select! { _ = shutdown.cancelled() => {}, _ = c.cancelled() => {} }, None => shutdown.cancelled().await }
+    };
+    let error = tokio::select! {
+        biased;
+        () = wait_cancel => None,
+        res = connect_and_init(proc_.info(), username, entry) => match res { Ok(ch) => return Some(Ok((proc_, ch))), Err(e) => Some(e) }
     };
     stop_entry_channels(entry).await;
     proc_.stop().await;
@@ -316,25 +330,28 @@ impl<E: KernelEntry> KernelPool<E> {
     }
 
     /// Start a kernel, publish it in the pool and watch its heartbeat.
-    pub async fn create(&self, launch: Launch, entry: Arc<E>) -> Reply<Arc<ManagedKernel<E>>> {
+    pub async fn create(&self, launch: Launch, entry: Arc<E>, cancel: Option<&CancellationToken>) -> Reply<Arc<ManagedKernel<E>>> {
         let mut guard = AbortCreateGuard { teardowns: self.teardowns.clone(), entry: Some(entry.clone()) };
-        let started = self.start(launch, &entry).await;
+        let started = self.start(launch, &entry, cancel).await;
         guard.disarm();
-        match &started { Ok(gk) => gk.lifecycle.start_watcher().await, Err(_) => close_entry(&entry).await }
+        if started.is_err() { close_entry(&entry).await; }
         started.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("kernel failed to start: {e}")))
     }
 
-    async fn start(&self, launch: Launch, entry: &Arc<E>) -> Result<Arc<ManagedKernel<E>>, String> {
-        const STOPPING: &str = "gateway shutting down";
-        let (proc_, ch) = bring_up(&self.root, self.username, &launch, entry, &self.shutdown).await.ok_or(STOPPING)??;
+    async fn start(&self, launch: Launch, entry: &Arc<E>, cancel: Option<&CancellationToken>) -> Result<Arc<ManagedKernel<E>>, String> {
+        let cancelled = || self.shutdown.is_cancelled() || cancel.is_some_and(CancellationToken::is_cancelled);
+        let cancel_err = || if self.shutdown.is_cancelled() { "gateway shutting down" } else { "request cancelled" }.to_string();
+        if cancelled() { return Err(cancel_err()); }
+        let (proc_, ch) = bring_up(&self.root, self.username, &launch, entry, &self.shutdown, cancel).await.ok_or_else(cancel_err)??;
         if !entry.core().transition(ChannelState::Ready(ch)) { proc_.stop().await; return Err("kernel channels lost during startup".into()); }
         let gk = Arc::new(ManagedKernel { lifecycle: KernelLifecycle::new(launch, proc_, entry.core().clone()), entry: entry.clone() });
         let mut map = self.kernels.write().await;
-        if self.shutdown.is_cancelled() {
+        if cancelled() {
             drop(map);
             shutdown_kernel(&gk).await;
-            return Err(STOPPING.into());
+            return Err(cancel_err());
         }
+        gk.lifecycle.start_watcher().await;
         map.insert(gk.kid().into(), gk.clone());
         Ok(gk)
     }
@@ -368,7 +385,7 @@ impl<E: KernelEntry> KernelPool<E> {
         gk.lifecycle.abort_watcher().await;
         gk.lifecycle.terminate_proc().await;
         if gk.lifecycle.is_deleted() { return Err(no_kernel()); }
-        let started = bring_up(&self.root, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted).await.ok_or_else(no_kernel)?;
+        let started = bring_up(&self.root, self.username, &gk.lifecycle.launch, &gk.entry, &gk.lifecycle.deleted, None).await.ok_or_else(no_kernel)?;
         let installed = match started { Ok((proc_, ch)) => self.install(&gk, proc_, ch).await, Err(e) => Err(e) };
         if gk.lifecycle.is_deleted() { return Err(no_kernel()); }
         if let Err(e) = installed {
@@ -425,7 +442,7 @@ impl<E: KernelEntry> KernelPool<E> {
                 if !core.is_running() { break; }
                 idle.await;
             }
-            let mut running = core.begin_collector(&mut msg);
+            let running = core.begin_collector(&mut msg);
             gk.entry.handle_message(running.session_id(), msg).await?;
             running.collect(Msg::is_output).await.map_err(|e| e.to_string())
         };
@@ -450,6 +467,7 @@ impl KernelMux {
     pub fn new(path: Option<String>) -> Arc<Self> { Arc::new(Self { core: MuxCore::new("jupygate"), path: std::sync::Mutex::new(path) }) }
 
     pub fn path(&self) -> Option<String> { self.path.lock().unwrap().clone() }
+    pub fn set_path(&self, path: Option<String>) { *self.path.lock().unwrap() = path; }
 }
 
 impl KernelEntry for KernelMux {
@@ -465,8 +483,9 @@ pub type Kernels = KernelPool<KernelMux>;
 
 impl Kernels {
     /// Spawn a new independent kernel, wait until ready, and publish it under a fresh ID.
-    pub async fn launch(&self, input: LaunchInput, path: Option<String>) -> Reply<KernelModel> {
-        Ok(self.create(Launch::resolve(input).await?, KernelMux::new(path)).await?.model().await)
+    pub async fn launch(&self, mut input: LaunchInput, cancel: Option<&CancellationToken>) -> Reply<KernelModel> {
+        let path = input.path.take();
+        Ok(self.create(Launch::resolve(input).await?, KernelMux::new(path), cancel).await?.model().await)
     }
 }
 

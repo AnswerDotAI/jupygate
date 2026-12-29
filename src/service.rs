@@ -110,7 +110,6 @@ const SYSTEMD_SYS_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 /// Keep the installer's data directory as a default, not an explicit --env-dir overriding the service's environment file.
 fn service_env(binary: &Path, config: &Config, system: &str) -> Vec<(&'static str, String)> {
     let mut vars = vec![("PATH", format!("{}:{system}", binary.parent().unwrap_or(Path::new("/")).display()))];
-    if let Some(venv) = bootstrap::venv_prefix(binary) { vars.push(("VIRTUAL_ENV", venv.display().to_string())); }
     if let Some(xdg) = config.xdg_data_home.as_deref().filter(|p| p.is_absolute()) { vars.push(("XDG_DATA_HOME", xdg.display().to_string())); }
     vars
 }
