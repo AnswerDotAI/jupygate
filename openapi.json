@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "jupygate",
-    "version": "0.2.8"
+    "version": "0.2.9"
   },
   "paths": {
     "/": {
