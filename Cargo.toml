@@ -21,11 +21,12 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 futures-util = "0.3"
 kernmini = ">=0.1.35, <1"
 nbmini = ">=0.1.0, <1"
 nix = { version = "0.32", features = ["signal"] }
-ptymini = ">=0.0.16, <1"
+ptymini = { version = ">=0.0.17, <1", features = ["tokio"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 schemars = "1"

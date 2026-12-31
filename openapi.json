@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "jupygate",
-    "version": "0.2.9"
+    "version": "0.2.10"
   },
   "paths": {
     "/": {
@@ -1041,6 +1041,17 @@
   },
   "components": {
     "schemas": {
+      "ErrMsg": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ]
+      },
       "Status": {
         "type": "object",
         "properties": {
@@ -1055,32 +1066,6 @@
           "version",
           "cwd"
         ]
-      },
-      "GetQ": {
-        "type": "object",
-        "properties": {
-          "type": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "format": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "content": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint8",
-            "minimum": 0,
-            "maximum": 255
-          }
-        }
       },
       "ContentsModel": {
         "type": "object",
@@ -1322,17 +1307,6 @@
           }
         }
       },
-      "ChannelsQ": {
-        "type": "object",
-        "properties": {
-          "session_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
       "KernelSpecs": {
         "type": "object",
         "properties": {
@@ -1447,17 +1421,6 @@
           }
         }
       },
-      "PathQ": {
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
       "TermModel": {
         "type": "object",
         "properties": {
@@ -1556,17 +1519,6 @@
             ]
           }
         }
-      },
-      "ErrMsg": {
-        "type": "object",
-        "properties": {
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "message"
-        ]
       }
     }
   }

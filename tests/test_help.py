@@ -62,6 +62,9 @@ def test_port_file(tmp_path):
     for extra in (['--token', ''], ['--token', '  '], ['--token-file', str(empty_tok)]):
         r = subprocess.run(['jupygate', '--port', '0', '--root', str(tmp_path), *extra], capture_output=True, text=True, timeout=10)
         assert r.returncode == 2 and 'empty' in r.stderr
+    for bad_cull in ('-5', 'nan', 'inf'):
+        r = subprocess.run(['jupygate', '--port', '0', '--root', str(tmp_path), '--cull-idle', bad_cull], capture_output=True, text=True, timeout=10)
+        assert r.returncode == 2 and 'non-negative' in r.stderr
 
 
 def test_unix_socket(tmp_path):

@@ -59,19 +59,22 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Re
 /// Write via a hidden sibling temp file, capture its metadata from the open file handle before rename, then atomically replace `path`, creating missing parents. Removes the temp file on failure.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> { atomic_write_mode(path, bytes, None) }
 
-/// `abs` itself if free, else the first free `stem_n.ext` (n = 1, 2, ...).
-pub fn unq_path(abs: &Path, mut occupied: impl FnMut(&Path) -> bool) -> PathBuf {
-    if !occupied(abs) { return abs.to_path_buf(); }
-    let stem = abs.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = abs.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let parent = abs.parent().unwrap_or(Path::new(""));
-    (1..).map(|n| parent.join(format!("{stem}_{n}{ext}"))).find(|p| !occupied(p)).unwrap()
+fn unique_name(dir: &Path, stem: &str, ext: &str, sep: &str, mut occupied: impl FnMut(&Path) -> bool) -> PathBuf {
+    let first = dir.join(format!("{stem}{ext}"));
+    if !occupied(&first) { return first; }
+    (1..).map(|n| dir.join(format!("{stem}{sep}{n}{ext}"))).find(|p| !occupied(p)).unwrap()
 }
 
-/// Format Unix epoch seconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
-pub fn rfc3339_secs(secs: f64) -> String {
-    let t = if secs.is_finite() && secs > 0.0 { UNIX_EPOCH + std::time::Duration::from_secs_f64(secs) } else { UNIX_EPOCH };
-    kernmini::rfc3339(t)
+fn split_name(p: &Path) -> (String, String) {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (stem, ext)
+}
+
+/// `abs` itself if free, else the first free `stem_n.ext` (n = 1, 2, ...).
+pub fn unq_path(abs: &Path, occupied: impl FnMut(&Path) -> bool) -> PathBuf {
+    let (stem, ext) = split_name(abs);
+    unique_name(abs.parent().unwrap_or(Path::new("")), &stem, &ext, "_", occupied)
 }
 
 pub fn mtime_secs(md: &fs::Metadata) -> f64 { md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
@@ -122,6 +125,7 @@ fn entry_exists(p: &Path) -> bool { p.symlink_metadata().is_ok() }
 
 /// Read a Jupyter contents model from disk under `root`.
 pub fn get_model(root: &Path, rel: &str, content: bool, req_type: Option<&str>, req_format: Option<&str>) -> Reply<ContentsModel> {
+    if let Some(fmt) = req_format && !matches!(fmt, "text" | "base64") { return Err(bad_request(format!("Format {fmt:?} is invalid"))); }
     let rel = clean_rel(rel);
     let (abs, _) = checked_path(root, &rel)?;
     let mut m = stat_model(root, &abs).ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {rel:?}")))?;
@@ -143,8 +147,7 @@ pub fn get_model(root: &Path, rel: &str, content: bool, req_type: Option<&str>, 
             let bytes = fs::read(&abs)?;
             let (body, fmt) = match req_format {
                 Some("base64") => (b64().encode(bytes), "base64"),
-                Some("text") => (String::from_utf8(bytes).map_err(|_| bad_request("file is not UTF-8"))?, "text"), None => encode_bytes(bytes),
-                Some(other) => return Err(bad_request(format!("invalid format {other:?}")))
+                Some("text") => (String::from_utf8(bytes).map_err(|_| bad_request("file is not UTF-8"))?, "text"), _ => encode_bytes(bytes)
             };
             m.mimetype = Some(guess_mimetype(&abs, Some(fmt)));
             (Value::String(body), fmt)
@@ -223,19 +226,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn next_copy_path(dir: &Path, src_name: &str) -> PathBuf {
-    let (stem, ext) = if let Some(base) = src_name.strip_suffix(".ipynb") { (base, ".ipynb") }
-    else if let Some((s, _)) = src_name.rsplit_once('.') { (s, &src_name[s.len()..]) }
-    else { (src_name, "") };
-    next_untitled_path(dir, stem, ext, "-Copy")
-}
-
-fn next_untitled_path(dir: &Path, base: &str, ext: &str, sep: &str) -> PathBuf {
-    let first = dir.join(format!("{base}{ext}"));
-    if !entry_exists(&first) { return first; }
-    (1..).map(|n| dir.join(format!("{base}{sep}{n}{ext}"))).find(|cand| !entry_exists(cand)).unwrap()
-}
-
 fn validate_ext(ext: &str) -> Reply<()> {
     if ext.contains('/') || ext.contains('\\') || ext.contains('\0') || ext.contains("..") { return Err(bad_request(format!("invalid extension: {ext:?}"))); }
     Ok(())
@@ -252,8 +242,9 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<Contents
         let (src_abs, src_real) = checked_path(root, &src_rel)?;
         if !entry_exists(&src_abs) { return Err(fail(StatusCode::NOT_FOUND, format!("file or directory does not exist: {src_rel:?}"))); }
         if src_abs == root { return Err(bad_request("cannot copy root directory")); }
-        let src_name = src_abs.file_name().ok_or_else(|| bad_request("cannot copy root directory"))?.to_string_lossy();
-        let dst_abs = next_copy_path(&dir_abs, &src_name);
+        if src_abs.file_name().is_none() { return Err(bad_request("cannot copy root directory")); }
+        let (stem, ext) = split_name(&src_abs);
+        let dst_abs = unique_name(&dir_abs, &stem, &ext, "-Copy", entry_exists);
         if src_abs.is_dir() {
             if dir_real.starts_with(&src_real) { return Err(bad_request("cannot copy a directory into itself")); }
             copy_dir_recursive(&src_abs, &dst_abs)?;
@@ -264,8 +255,8 @@ pub fn post_in_dir(root: &Path, dir_rel: &str, body: PostBody) -> Reply<Contents
     validate_ext(&ext)?;
     let typ = model_type(body.type_.as_deref(), ext == ".ipynb")?;
     let target = match typ {
-        "directory" => next_untitled_path(&dir_abs, "Untitled Folder", "", " "), "notebook" => next_untitled_path(&dir_abs, "Untitled", ".ipynb", ""),
-        _ => next_untitled_path(&dir_abs, "untitled", &ext, "")
+        "directory" => unique_name(&dir_abs, "Untitled Folder", "", " ", entry_exists),
+        "notebook" => unique_name(&dir_abs, "Untitled", ".ipynb", "", entry_exists), _ => unique_name(&dir_abs, "untitled", &ext, "", entry_exists)
     };
     if typ != "directory" { return write_content(root, &target, typ, None, None); }
     fs::create_dir(&target)?;
@@ -302,12 +293,11 @@ pub fn delete_disk(root: &Path, rel: &str) -> Reply<()> {
     Ok(())
 }
 
-async fn get_root(State(app): State<AppState>, Qry(q): Qry<GetQ>) -> Reply { get_path(State(app), AxPath(String::new()), Qry(q)).await }
+async fn get_root(State(app): State<AppState>, Qry(q): Qry<GetQ>) -> Reply<Json<ContentsModel>> { get_path(State(app), AxPath(String::new()), Qry(q)).await }
 
-async fn get_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Qry(q): Qry<GetQ>) -> Reply {
+async fn get_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Qry(q): Qry<GetQ>) -> Reply<Json<ContentsModel>> {
     let content = match q.content { None | Some(1) => true, Some(0) => false, Some(other) => return Err(bad_request(format!("Content {other} is invalid"))) };
-    if let Some(fmt) = q.format.as_deref() && !matches!(fmt, "text" | "base64") { return Err(bad_request(format!("Format {fmt:?} is invalid"))); }
-    Ok(Json(get_model(&app.root, &rel, content, q.type_.as_deref(), q.format.as_deref())?).into_response())
+    Ok(Json(get_model(&app.root, &rel, content, q.type_.as_deref(), q.format.as_deref())?))
 }
 
 async fn put_path(State(app): State<AppState>, AxPath(rel): AxPath<String>, Body(body): Body<PutBody>) -> Reply {

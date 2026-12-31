@@ -8,10 +8,10 @@ use std::path::Path;
 fn builds_native_service_definitions() {
     let config = Config { workdir: "/Users/a/x mojo".into(), env_file: Some("/Users/a/.secrets".into()),
         token_file: Some("/Users/a/.config/jupygate/token".into()), xdg_data_home: None,
-        server: ["--host", "0.0.0.0", "--trust-loopback", "--tls", "--root", "/Users/a/My Git"].map(String::from).to_vec() };
+        server: ["--host", "0.0.0.0", "--trust-loopback", "--tls", "--root", "/Users/a/My $Git"].map(String::from).to_vec() };
     let cmd = server_command(Path::new("/venv/bin/jupygate"), &config);
-    assert_eq!(cmd[0..2], ["/bin/bash", "-lc"]);
-    assert!(cmd[2].contains("--root '/Users/a/My Git'"));
+    assert_eq!(cmd[..6], ["/bin/bash", "-lc", r#"set -a; . "$1"; shift; exec "$@""#, "_", "/Users/a/.secrets", "/venv/bin/jupygate"]);
+    assert_eq!(cmd[6..], config.server);
 
     #[cfg(target_os = "macos")]
     {
@@ -30,13 +30,14 @@ fn builds_native_service_definitions() {
     let unit = systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config);
     assert!(unit.contains("WorkingDirectory=/Users/a/x\\x20mojo"));
     assert!(unit.contains("Restart=on-failure\nKillSignal=SIGINT\nKillMode=mixed"));
-    assert!(unit.contains("\"/bin/bash\" \"-lc\""));
+    assert!(unit.contains(r#"ExecStart="/bin/bash" "-lc" "set -a; . \"$$1\"; shift; exec \"$$@\"" "_" "/Users/a/.secrets" "/venv/bin/jupygate""#));
+    assert!(unit.contains(r#""--root" "/Users/a/My $$Git""#));
     assert!(unit.contains("Environment=\"PATH=/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\""));
     assert!(!unit.contains("VIRTUAL_ENV="));
 
-    let config = Config { env_file: None, xdg_data_home: Some("/data/xdg".into()), ..config };
+    let config = Config { env_file: None, xdg_data_home: Some("/data/$xdg".into()), ..config };
     assert_eq!(server_command(Path::new("/venv/bin/jupygate"), &config)[1..], config.server);
-    assert!(systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config).contains("Environment=\"XDG_DATA_HOME=/data/xdg\""));
+    assert!(systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &config).contains("Environment=\"XDG_DATA_HOME=/data/$xdg\""));
     let rel_xdg = Config { xdg_data_home: Some("relative/xdg".into()), ..config };
     assert!(!systemd_unit("jupygate", &cmd, Path::new("/venv/bin/jupygate"), &rel_xdg).contains("XDG_DATA_HOME="));
 }

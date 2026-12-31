@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 pub use kernmini::Session;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 /// The shared Jupyter message plus its gateway channel tag.
 #[derive(Clone, Debug)]
@@ -25,16 +25,20 @@ impl std::ops::DerefMut for Msg { fn deref_mut(&mut self) -> &mut Self::Target {
 /// An execution's iopub messages as outputs for `nbmini::output::render`: each message's type and content
 pub fn iopub(msgs: &[Msg]) -> impl Iterator<Item = (&str, &Value)> { msgs.iter().map(|m| (m.msg_type(), &m.content)) }
 
+#[derive(serde::Serialize)]
+struct OutFrame<'a> {
+    header: &'a Map<String, Value>, parent_header: &'a Map<String, Value>, metadata: &'a Map<String, Value>, content: &'a Value, channel: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")] buffers: Option<&'static [()]>
+}
+
 /// Encode for the websocket: JSON text frame, or the legacy binary frame if buffers are present.
 pub(crate) fn to_frame(msg: &Msg) -> axum::extract::ws::Message {
     use axum::extract::ws::Message;
-    let mut v = json!({
-        "header": msg.header, "parent_header": msg.parent_header, "metadata": msg.metadata,
-        "content": msg.content, "channel": msg.channel,
-    });
-    if msg.buffers.is_empty() { return Message::Text(v.to_string().into()); }
-    v["buffers"] = json!([]);
-    let body = v.to_string();
+    let binary = !msg.buffers.is_empty();
+    let frame = OutFrame { header: &msg.header, parent_header: &msg.parent_header, metadata: &msg.metadata, content: &msg.content, channel: &msg.channel,
+        buffers: binary.then_some(&[]) };
+    let body = serde_json::to_string(&frame).expect("wire frame serializes");
+    if !binary { return Message::Text(body.into()); }
     let bufs: Vec<&[u8]> = msg.buffers.iter().map(Bytes::as_ref).collect();
     Message::Binary(nbmini::encode_ws_frame(body.as_bytes(), &bufs).into())
 }
@@ -49,13 +53,19 @@ pub(crate) fn from_frame(m: &axum::extract::ws::Message) -> Result<Msg, String> 
     }
 }
 
+fn empty_obj() -> Value { Value::Object(Map::new()) }
+
+#[derive(serde::Deserialize)]
+struct InFrame {
+    #[serde(default)] channel: Option<String>, #[serde(default)] header: Map<String, Value>, #[serde(default)] parent_header: Map<String, Value>,
+    #[serde(default)] metadata: Map<String, Value>, #[serde(default = "empty_obj")] content: Value
+}
+
 fn from_parts(body: &[u8], buffers: Vec<Bytes>) -> Result<Msg, String> {
-    let mut v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let channel = v["channel"].as_str().unwrap_or("shell").to_string();
-    let take = |v: &mut Value, k: &str| v.get_mut(k).map(Value::take).unwrap_or(json!({}));
-    let header: serde_json::Map<String, Value> = serde_json::from_value(take(&mut v, "header")).map_err(|e| e.to_string())?;
-    if header.get("msg_type").and_then(Value::as_str).is_none_or(str::is_empty) { return Err("missing header.msg_type".into()); }
-    Ok(Msg { message: kernmini::Message { identities: vec![], header,
-            parent_header: serde_json::from_value(take(&mut v, "parent_header")).map_err(|e| e.to_string())?,
-            metadata: serde_json::from_value(take(&mut v, "metadata")).map_err(|e| e.to_string())?, content: take(&mut v, "content"), buffers }, channel })
+    let w: InFrame = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if w.header.get("msg_type").and_then(Value::as_str).is_none_or(str::is_empty) { return Err("missing header.msg_type".into()); }
+    let channel = w.channel.unwrap_or_else(|| "shell".into());
+    Ok(Msg {
+        message: kernmini::Message { identities: vec![], header: w.header, parent_header: w.parent_header, metadata: w.metadata, content: w.content, buffers },
+        channel })
 }
