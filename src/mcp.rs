@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::api::{Body, Reply};
 use crate::bootstrap::{env_path, join_paths_unique};
-use crate::gateway::{KernelBackend, KernelEntry, KernelModel, KernelPool, LaunchInput, ManagedKernel};
+use crate::gateway::{KernelBackend, KernelModel, LaunchInput, ManagedKernel};
 use crate::kernelspec;
 use crate::server::origin_ok;
 use crate::session::{Msg, iopub};
@@ -168,19 +168,8 @@ const NO_CURRENT: &str = "no current kernel: call create or use_kernel first";
 impl Mcp {
     pub fn new(server_name: &'static str) -> Self { Self { sessions: Mutex::new(HashMap::new()), server_name } }
 
-    /// Count each session as a connection to its current kernel.
-    pub fn add_connections<'a>(&self, models: impl IntoIterator<Item = &'a mut KernelModel>) {
-        let sessions = self.sessions.lock().unwrap();
-        for m in models { m.connections += sessions.values().filter(|s| s.current.as_ref() == Some(&m.id)).count(); }
-    }
-
-    /// Build base `KernelModel`s for every kernel in `pool`, including MCP session connections.
-    pub async fn kernel_models<E: KernelEntry>(&self, pool: &KernelPool<E>) -> Vec<KernelModel> {
-        let mut ms = Vec::new();
-        for gk in pool.list().await { ms.push(gk.model().await); }
-        self.add_connections(&mut ms);
-        ms
-    }
+    /// Count MCP sessions whose current kernel is `kid`.
+    pub fn connections(&self, kid: &str) -> usize { self.sessions.lock().unwrap().values().filter(|s| s.current.as_deref() == Some(kid)).count() }
 
     fn initialize_session(&self, known: Option<&str>, protocol: &'static str, defaults: Defaults) -> String {
         let mut sessions = self.sessions.lock().unwrap();
@@ -247,21 +236,22 @@ impl Mcp {
         match name {
             "list_kernels" => {
                 let current = self.current(backend, sid).await;
-                let mut ms = self.kernel_models(backend.pool()).await;
-                ms.sort_by(|a, b| a.id.cmp(&b.id));
-                let is_current = |m: &&KernelModel| current.as_ref() == Some(&m.id);
-                let lines = ms.iter().map(|m| {
+                let mut ms = backend.kernel_models().await;
+                ms.sort_by(|a, b| a.borrow().id.cmp(&b.borrow().id));
+                let is_current = |m: &KernelModel| current.as_deref() == Some(&m.id);
+                let lines: Vec<_> = ms.iter().map(|m| {
+                    let m = m.borrow();
                     let path = m.path.as_deref().map(|p| format!("  path={p}")).unwrap_or_default();
-                    let cur = if is_current(&m) { "  <- current" } else { "" };
+                    let cur = if is_current(m) { "  <- current" } else { "" };
                     format!("{}  {}  kernel={}  language={}  connections={}{path}{cur}", m.id, m.execution_state, m.name, m.language, m.connections)
-                }).collect::<Vec<_>>();
+                }).collect();
                 let mut result = text_result(if lines.is_empty() { "no kernels".into() } else { lines.join("\n") });
-                result["_meta"] = json!({"current_kernel": ms.iter().find(is_current).map(|m| &m.name)});
+                result["_meta"] = json!({"current_kernel": ms.iter().map(Borrow::borrow).find(|m| is_current(m)).map(|m| &m.name)});
                 Ok(result)
             }
             "create" => self.open(backend, sid, args, cancel).await,
             "use_kernel" => {
-                let m = resolve_kernel(backend, required_arg(args, "kernel")?).await?.model().await;
+                let m = resolve_kernel(backend, required_arg(args, "kernel")?).await?.model();
                 if matches!(m.execution_state.as_str(), "dead" | "restarting") { return Err(format!("kernel {} is {}", m.id, m.execution_state)); }
                 self.session(sid, |s| s.current = Some(m.id.clone()));
                 Ok(text_result(kernel_reply("current", &m)))

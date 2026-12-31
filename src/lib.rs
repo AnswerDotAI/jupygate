@@ -26,7 +26,7 @@ use api::{Body, Reply, bad_request};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Json;
-use gateway::{CancellationToken, KernelBackend, KernelModel, Kernels, LaunchInput, no_kernel};
+use gateway::{CancellationToken, GatewayKernel, KernelBackend, KernelModel, Kernels, LaunchInput};
 use mcp::{Mcp, McpBackend};
 use serde_json::Value;
 use sessions::Sessions;
@@ -41,9 +41,9 @@ pub static SELF_URL: OnceLock<String> = OnceLock::new();
 pub struct AppState { pub kernels: Arc<Kernels>, pub sessions: Arc<Sessions>, pub terminals: Arc<Terminals>, pub root: Arc<PathBuf>, pub mcp: Arc<Mcp> }
 
 impl AppState {
-    async fn forget_kernel(&self, kid: &str) {
+    fn forget_kernel(&self, kid: &str) {
         self.mcp.clear_kernel(kid);
-        self.sessions.remove_by_kernel(kid).await;
+        self.sessions.remove_by_kernel(kid);
     }
 }
 
@@ -53,58 +53,59 @@ impl KernelBackend for AppState {
     fn version(&self) -> &'static str { env!("CARGO_PKG_VERSION") }
     fn pool(&self) -> &Arc<Kernels> { &self.kernels }
 
-    async fn kernel_model(&self, kid: &str) -> Option<KernelModel> {
-        let mut m = self.kernels.get(kid).await?.model().await;
-        self.mcp.add_connections([&mut m]);
-        Some(m)
+    fn model_of(&self, gk: &GatewayKernel) -> KernelModel {
+        let mut m = gk.model();
+        m.connections += self.mcp.connections(&m.id);
+        m
     }
 
     async fn delete_kernel(&self, kid: &str) -> bool {
         let ok = self.kernels.delete(kid).await.is_some();
-        if ok { self.forget_kernel(kid).await; }
+        if ok { self.forget_kernel(kid); }
         ok
     }
 
     async fn restart_kernel(&self, kid: &str) -> Reply<KernelModel> {
-        if let Err(e) = self.kernels.restart(kid).await { self.forget_kernel(kid).await; return Err(e); }
-        self.kernel_model(kid).await.ok_or_else(no_kernel)
+        match self.kernels.restart(kid).await { Ok(gk) => Ok(self.model_of(&gk)), Err(e) => { self.forget_kernel(kid); Err(e) } }
     }
 }
 
 impl McpBackend for AppState {
     fn mcp(&self) -> &Mcp { &self.mcp }
-    async fn create_kernel(&self, input: LaunchInput, cancel: &CancellationToken) -> Reply<KernelModel> { self.kernels.launch(input, Some(cancel)).await }
+    async fn create_kernel(&self, input: LaunchInput, cancel: &CancellationToken) -> Reply<KernelModel> {
+        self.kernels.launch(input, Some(cancel)).await.map(|gk| self.model_of(&gk))
+    }
 }
 
 impl term::TermBackend for AppState { fn terminals(&self) -> &Terminals { &self.terminals } }
 
-async fn list_kernels(State(app): State<AppState>) -> Json<Vec<KernelModel>> { Json(app.mcp.kernel_models(&app.kernels).await) }
+async fn list_kernels(State(app): State<AppState>) -> Json<Vec<KernelModel>> { Json(app.kernel_models().await) }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct CreateKernelBody { #[serde(flatten)] launch: LaunchInput }
 
 async fn create_kernel(State(app): State<AppState>, Body(b): Body<CreateKernelBody>) -> Reply<(StatusCode, Json<KernelModel>)> {
     if let Some(p) = b.launch.path.as_deref() { paths::canonical_rel(&app.root, p).map_err(bad_request)?; }
-    Ok((StatusCode::CREATED, Json(app.kernels.launch(b.launch, None).await?)))
+    app.kernels.launch(b.launch, None).await.map(|gk| (StatusCode::CREATED, Json(app.model_of(&gk))))
+}
+
+async fn openapi_json() -> ([(axum::http::header::HeaderName, &'static str); 1], &'static str) {
+    static DOC: OnceLock<String> = OnceLock::new();
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], DOC.get_or_init(|| spec(false).to_string()).as_str())
 }
 
 crate::routes! {
+    get "/openapi.json" => openapi_json,
     pub get "/api/kernels" => list_kernels ret(Vec<KernelModel>),
     pub post "/api/kernels" => create_kernel body(CreateKernelBody) ret(KernelModel),
 }
 
-fn base_routes() -> openapi::RouteSet<AppState> {
+fn all_routes() -> openapi::RouteSet<AppState> {
     routes().merge(gateway::routes()).merge(contents::routes()).merge(sessions::routes()).merge(kernelspec::routes()).merge(mcp::routes()).merge(term::routes())
 }
 
-fn all_routes() -> openapi::RouteSet<AppState> {
-    let base = base_routes();
-    let public_doc = openapi::spec("jupygate", env!("CARGO_PKG_VERSION"), &base.routes, false);
-    base.merge(openapi::openapi_routes(public_doc))
-}
-
 /// The OpenAPI document: with `full`, every route; otherwise the public ones only.
-pub fn spec(full: bool) -> Value { let all = all_routes(); openapi::spec("jupygate", env!("CARGO_PKG_VERSION"), &all.routes, full) }
+pub fn spec(full: bool) -> Value { openapi::spec("jupygate", env!("CARGO_PKG_VERSION"), &all_routes().routes, full) }
 
 pub fn main() {
     server::Server::from_cli(&bootstrap::JUPYGATE).run(|ctx| async move {

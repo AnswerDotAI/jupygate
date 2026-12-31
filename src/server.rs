@@ -4,6 +4,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use std::ffi::OsString;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -19,63 +20,88 @@ use crate::gateway::ManagedKernel;
 use crate::mcp::McpBackend;
 use crate::service;
 
-const SHARED_FLAGS: &str = "[--host H] [--port N] [--port-file PATH] [--unix-socket PATH] [--token T | --token-file PATH] [--trust-loopback] [--root DIR] [--tls] [--cull-idle SECONDS] [--exit-with-parent] [--myenv] [--env-dir DIR] [--base PREFIX]";
-
-fn usage(name: &str, extra: &str) -> String {
-    if extra.is_empty() { format!("usage: {name} {SHARED_FLAGS}") } else { format!("usage: {name} {SHARED_FLAGS} {extra}") }
-}
-
 fn die<T>(msg: impl std::fmt::Display) -> T {
     eprintln!("{msg}");
     process::exit(2);
 }
 
-#[derive(Default)]
-struct ServerOpts {
-    host: Option<String>, port: Option<u16>, port_file: Option<PathBuf>, unix_socket: Option<PathBuf>, token: Option<String>, token_file: Option<String>,
-    trust_loopback: bool,
-    /// Built-in self-signed HTTPS/WSS (`--tls`): required by remote `jupygate` and `rustygate` deployments directly without assuming a reverse proxy.
-    tls: bool, root: PathBuf, cull_idle: f64, exit_with_parent: bool, bootstrap: BootstrapOpts,
+fn parse_cull_idle(s: &str) -> Result<f64, String> {
+    let secs: f64 = s.parse().map_err(|_| "--cull-idle must be a number of seconds")?;
+    Ok(crate::gateway::validate_cull_idle(Some(secs))?.unwrap_or(0.0))
+}
+
+/// Gateway-specific CLI flags parsed alongside `Server`'s shared flags.
+pub trait ExtraArgs: clap::Args {
+    /// Serialize gateway-specific flags for `service install`, resolving any relative paths.
+    fn to_service_args(&self) -> Result<Vec<String>, String> { Ok(vec![]) }
+}
+
+#[derive(clap::Args)]
+struct NoExtra;
+impl ExtraArgs for NoExtra {}
+
+#[derive(clap::Args)]
+pub(crate) struct ServerOpts {
+    /// Interface address to bind (default 127.0.0.1).
+    #[arg(long, value_name = "H")] host: Option<String>,
+    /// TCP port to listen on (default 8787; 0 picks an ephemeral port).
+    #[arg(long, value_name = "N")] port: Option<u16>,
+    /// Write the bound TCP port number to PATH once listening.
+    #[arg(long, value_name = "PATH")] port_file: Option<PathBuf>,
+    /// Listen on a 0600 Unix domain socket instead of TCP.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["host", "port", "port_file", "tls"])] unix_socket: Option<PathBuf>,
+    /// Static authentication token.
+    #[arg(long, value_name = "T", allow_hyphen_values = true, conflicts_with = "token_file")] token: Option<String>,
+    /// File containing the authentication token.
+    #[arg(long, value_name = "PATH")] token_file: Option<PathBuf>,
+    /// Allow loopback TCP and Unix socket peers to omit the token.
+    #[arg(long)] trust_loopback: bool,
+    // Keep built-in self-signed HTTPS/WSS (`--tls`): remote `jupygate` and `rustygate` deployments rely on it directly without a reverse proxy.
+    /// Serve HTTPS and WSS with a self-signed certificate generated at startup.
+    #[arg(long)] tls: bool,
+    /// Root directory served by the gateway.
+    #[arg(long, value_name = "DIR", default_value = ".")] root: PathBuf,
+    /// Cull idle kernels after SECONDS of inactivity (0 disables).
+    #[arg(long, value_name = "SECONDS", default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_cull_idle)] cull_idle: f64,
+    /// Exit when the parent process exits.
+    #[arg(long)] exit_with_parent: bool, #[command(flatten)] bootstrap: BootstrapOpts,
+}
+
+#[derive(clap::Parser)]
+#[command(args_conflicts_with_subcommands = true)]
+struct Cli<E: ExtraArgs> { #[command(subcommand)] command: Option<Command<E>>, #[command(flatten)] server: ServerOpts, #[command(flatten)] extra: E }
+
+#[derive(clap::Subcommand)]
+enum Command<E: ExtraArgs> {
+    /// Prepare or refresh the gateway's Python environment.
+    Setup(bootstrap::SetupArgs),
+    /// Install or control the gateway as a user service.
+    Service { #[command(subcommand)] action: service::ServiceCmd<E> },
 }
 
 enum Listener { Tcp(std::net::TcpListener), Unix(std::os::unix::net::UnixListener, PathBuf) }
 
-/// Reads the value after a command-line flag.
-pub type FlagValue<'a> = &'a mut dyn FnMut() -> Result<String, String>;
-
 impl ServerOpts {
-    fn parse<E: Default>(
-        args: impl IntoIterator<Item = String>, usage: &str, mut extra: impl FnMut(&mut E, &str, FlagValue<'_>) -> Result<bool, String>
-    ) -> Result<(Self, E), String> {
-        let parse = || {
-            let mut o = Self { root: ".".into(), ..Default::default() };
-            let mut ext = E::default();
-            let mut args = args.into_iter();
-            while let Some(a) = args.next() {
-                let mut val = || args.next().ok_or_else(|| format!("{a} needs a value"));
-                match a.as_str() {
-                    "--host" => o.host = Some(val()?), "--port" => o.port = Some(val()?.parse().map_err(|_| "--port must be a number")?),
-                    "--port-file" => o.port_file = Some(val()?.into()), "--unix-socket" => o.unix_socket = Some(val()?.into()),
-                    "--token" => o.token = Some(val()?), "--token-file" => o.token_file = Some(val()?), "--trust-loopback" => o.trust_loopback = true,
-                    "--tls" => o.tls = true, "--root" => o.root = val()?.into(),
-                    "--cull-idle" => o.cull_idle = val()?.parse().map_err(|_| "--cull-idle must be a number of seconds")?,
-                    "--exit-with-parent" => o.exit_with_parent = true, "--help" | "-h" => { println!("{usage}"); process::exit(0) }
-                    _ if extra(&mut ext, &a, &mut val)? || o.bootstrap.parse_flag(&a, &mut val)? => {} _ => return Err(format!("unknown option {a}"))
-                }
-            }
-            if o.token.is_some() && o.token_file.is_some() { return Err("--token and --token-file are mutually exclusive".into()); }
-            if o.unix_socket.is_some() && (o.tls || o.port_file.is_some() || o.host.is_some() || o.port.is_some()) {
-                return Err("--unix-socket cannot be combined with --host, --port, --port-file, or --tls".into());
-            }
-            if o.bootstrap.myenv && (o.bootstrap.env_dir.is_some() || o.bootstrap.base.is_some()) {
-                return Err("--myenv cannot be combined with --env-dir or --base".into());
-            }
-            Ok((o, ext))
-        };
-        parse().map_err(|e: String| format!("{e}\n{usage}"))
-    }
-
     fn host(&self) -> &str { self.host.as_deref().unwrap_or("127.0.0.1") }
+
+    pub(crate) fn to_service_args(&self, spec: &EnvSpec) -> Result<(Vec<String>, Option<PathBuf>), String> {
+        let abs_path = |p: &Path| std::path::absolute(p).map_err(|e| format!("cannot resolve path: {e}"));
+        let abs = |p: &Path| abs_path(p).map(|p| p.display().to_string());
+        let token_file = self.token_file.as_deref().map(abs_path).transpose()?;
+        let env_dir = (!self.bootstrap.myenv).then(|| spec.explicit_dir(self.bootstrap.env_dir.as_deref())).flatten().as_deref().map(abs).transpose()?;
+        let pairs = [
+            ("--host", self.host.clone()), ("--port", self.port.map(|p| p.to_string())), ("--port-file", self.port_file.as_deref().map(abs).transpose()?),
+            ("--unix-socket", self.unix_socket.as_deref().map(abs).transpose()?), ("--token", self.token.clone()),
+            ("--token-file", token_file.as_ref().map(|p| p.display().to_string())), ("--cull-idle", (self.cull_idle > 0.0).then(|| self.cull_idle.to_string())),
+            ("--root", Some(service::existing(&self.root, "files root", Path::is_dir)?.display().to_string())), ("--env-dir", env_dir),
+            ("--base", self.bootstrap.base.as_deref().map(abs).transpose()?),
+        ];
+        let flags =
+            [("--trust-loopback", self.trust_loopback), ("--tls", self.tls), ("--exit-with-parent", self.exit_with_parent), ("--myenv", self.bootstrap.myenv)];
+        let mut out: Vec<String> = pairs.into_iter().filter_map(|(k, v)| v.map(|v| [k.into(), v])).flatten().collect();
+        out.extend(flags.into_iter().filter(|(_, on)| *on).map(|(k, _)| k.into()));
+        Ok((out, token_file))
+    }
 
     fn bind(&self) -> io::Result<(Listener, String)> {
         if let Some(p) = &self.unix_socket { let (listener, path) = bind_unix(p)?; return Ok((Listener::Unix(listener, path.clone()), uds_url(&path))); }
@@ -100,23 +126,22 @@ pub struct ServerCtx {
 
 impl Server {
     /// Parse CLI arguments, handling `service` and `setup` subcommands immediately, load the auth token, and resolve `--root`.
-    pub fn from_cli(spec: &EnvSpec) -> Self { Self::from_cli_with(spec, "", |(): &mut (), _, _| Ok(false)).0 }
+    pub fn from_cli(spec: &EnvSpec) -> Self { Self::from_cli_with::<NoExtra>(spec).0 }
 
-    /// Like `from_cli`, accepting gateway-specific flags parsed by `parse_extra` and documented by `extra_usage`.
-    pub fn from_cli_with<E: Default>(
-        spec: &EnvSpec, extra_usage: &str, mut parse_extra: impl FnMut(&mut E, &str, FlagValue<'_>) -> Result<bool, String>) -> (Self, E) {
-        let usage = usage(spec.name, extra_usage);
-        let mut args = env::args();
-        let program = args.next().expect("argv[0]");
-        let args: Vec<_> = args.collect();
-        match args.first().map(String::as_str) {
-            Some("service") => process::exit(
-                service::run(spec, &program, &args[1..], |a| ServerOpts::parse(a.iter().cloned(), &usage, &mut parse_extra).map(|_| ())).unwrap_or_else(die)),
-            Some("setup") => process::exit(bootstrap::run_setup(spec, &args[1..]).unwrap_or_else(die)), _ => {}
+    /// Like `from_cli`, accepting gateway-specific flags implementing `ExtraArgs`.
+    pub fn from_cli_with<E: ExtraArgs>(spec: &EnvSpec) -> (Self, E) {
+        let args: Vec<OsString> = env::args_os().collect();
+        let program = args.first().expect("argv[0]").to_string_lossy().into_owned();
+        let matches = <Cli<E> as clap::CommandFactory>::command().name(spec.name).bin_name(spec.name).try_get_matches_from(&args).unwrap_or_else(|e| e.exit());
+        let cli = <Cli<E> as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        match cli.command {
+            Some(Command::Setup(a)) => process::exit(bootstrap::run_setup(spec, a).unwrap_or_else(die)),
+            Some(Command::Service { action }) => process::exit(service::run(spec, &program, action).unwrap_or_else(die)), None => {}
         }
-        let (mut opts, extra) = ServerOpts::parse(args, &usage, parse_extra).unwrap_or_else(die);
+        let (mut opts, extra) = (cli.server, cli.extra);
         let token = load_token(opts.token.as_deref(), opts.token_file.as_deref()).unwrap_or_else(die);
         opts.root = std::path::absolute(&opts.root).expect("absolute served root");
+        if let Some(b) = &mut opts.bootstrap.base { *b = std::path::absolute(&*b).unwrap_or_else(die); }
         (Self { spec: *spec, opts, token }, extra)
     }
 
@@ -160,21 +185,31 @@ impl ServerCtx {
 
 pub(crate) fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs_f64() }
 
+pub(crate) fn rfc3339_secs(secs: f64) -> String {
+    let t = Duration::try_from_secs_f64(secs).ok().and_then(|d| UNIX_EPOCH.checked_add(d)).unwrap_or(UNIX_EPOCH);
+    kernmini::rfc3339(t)
+}
+
 pub fn cull_cutoff(now_secs: f64, global: f64, per_kernel: Option<f64>) -> Option<f64> {
     [Some(global), per_kernel].into_iter().flatten().filter(|&s| s.is_finite() && s > 0.0).reduce(f64::min).map(|s| now_secs - s)
 }
 
 pub fn should_cull(last_activity: f64, cutoff: f64, busy: bool, protected: bool) -> bool { !busy && !protected && last_activity < cutoff }
 
-fn load_token(token: Option<&str>, token_file: Option<&str>) -> Result<Option<String>, String> {
+fn load_token(token: Option<&str>, token_file: Option<&Path>) -> Result<Option<String>, String> {
     if std::env::var_os("JUPYGATE_TOKEN").is_some() {
         return Err("JUPYGATE_TOKEN is no longer supported; pass --token-file PATH (or --token T) instead and unset JUPYGATE_TOKEN".into());
     }
     let raw = match (token_file, token) {
-        (Some(path), _) => fs::read_to_string(path).map_err(|e| format!("cannot read token file {path}: {e}"))?.trim_end_matches(&['\r', '\n'][..]).to_string(),
-        (None, Some(t)) => t.to_string(), (None, None) => return Ok(None)
+        (Some(path), _) => {
+            fs::read_to_string(path).map_err(|e| format!("cannot read token file {}: {e}", path.display()))?.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+        (None, Some(t)) => t.to_string(),
+        (None, None) => return Ok(None),
     };
-    if raw.trim().is_empty() { return Err(token_file.map_or_else(|| "--token is empty".into(), |p| format!("token file {p} is empty"))); }
+    if raw.trim().is_empty() {
+        return Err(token_file.map_or_else(|| "--token is empty".into(), |p| format!("token file {} is empty", p.display())));
+    }
     Ok(Some(raw))
 }
 
@@ -286,32 +321,25 @@ async fn shutdown_signal(exit_with_parent: bool) {
     }
 }
 
-enum StartSlot<T> { Leader(StartGuard<T>), Wait(tokio::sync::watch::Receiver<Option<T>>) }
+enum StartSlot<'a, T> { Leader(StartGuard<'a, T>), Wait(tokio::sync::watch::Receiver<Option<T>>) }
 
 /// Outcome of `StartTable::get_or_start`.
 pub enum StartOutcome<T> { Created(T), Reused(T) }
 
-/// Holds a per-path in-flight start reservation until `finish` publishes an outcome or `Drop` clears it.
-pub struct StartGuard<T> {
-    starting: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<T>>>>>, path: String,
-    tx: Option<tokio::sync::watch::Sender<Option<T>>>
-}
+/// Holds a per-key in-flight start reservation until `finish` publishes an outcome or `Drop` clears it.
+pub struct StartGuard<'a, T> { table: &'a StartTable<T>, key: String, tx: tokio::sync::watch::Sender<Option<T>>, res: Option<T> }
 
-impl<T> StartGuard<T> {
-    pub fn finish(mut self, res: T) { self.starting.lock().unwrap().remove(&self.path); if let Some(tx) = self.tx.take() { let _ = tx.send(Some(res)); } }
-}
+impl<T> StartGuard<'_, T> { pub fn finish(mut self, res: T) { self.res = Some(res); } }
 
-impl<T> Drop for StartGuard<T> {
+impl<T> Drop for StartGuard<'_, T> {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.starting.lock().unwrap().remove(&self.path);
-            drop(tx);
-        }
+        self.table.starting.lock().unwrap().remove(&self.key);
+        if let Some(res) = self.res.take() { let _ = self.tx.send(Some(res)); }
     }
 }
 
 /// Coordinates concurrent path-bound kernel starts so one caller creates while waiters receive its outcome.
-pub struct StartTable<T> { starting: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<T>>>>> }
+pub struct StartTable<T> { starting: std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<T>>>> }
 
 impl<T> Default for StartTable<T> { fn default() -> Self { Self { starting: Default::default() } } }
 
@@ -319,21 +347,14 @@ impl<T: Clone> StartTable<T> {
     pub fn new() -> Self { Self::default() }
 
     /// Claim an unoccupied start slot for `key`, returning `None` if a start is already in flight.
-    pub fn try_claim(&self, key: &str) -> Option<StartGuard<T>> { match self.slot(key) { StartSlot::Leader(g) => Some(g), StartSlot::Wait(_) => None } }
+    pub fn try_claim(&self, key: &str) -> Option<StartGuard<'_, T>> { match self.slot(key) { StartSlot::Leader(g) => Some(g), StartSlot::Wait(_) => None } }
 
-    fn slot(&self, path: &str) -> StartSlot<T> {
+    fn slot(&self, key: &str) -> StartSlot<'_, T> {
         let mut map = self.starting.lock().unwrap();
-        if let Some(rx) = map.get(path) { return StartSlot::Wait(rx.clone()); }
+        if let Some(rx) = map.get(key) { return StartSlot::Wait(rx.clone()); }
         let (tx, rx) = tokio::sync::watch::channel(None);
-        map.insert(path.to_string(), rx);
-        StartSlot::Leader(StartGuard { starting: self.starting.clone(), path: path.to_string(), tx: Some(tx) })
-    }
-
-    async fn wait(mut rx: tokio::sync::watch::Receiver<Option<T>>) -> Option<T> {
-        loop {
-            if let Some(res) = rx.borrow().clone() { return Some(res); }
-            if rx.changed().await.is_err() { return rx.borrow().clone(); }
-        }
+        map.insert(key.to_string(), rx);
+        StartSlot::Leader(StartGuard { table: self, key: key.to_string(), tx, res: None })
     }
 }
 
@@ -343,9 +364,10 @@ impl<T: Clone, E: Clone> StartTable<Result<T, E>> {
         FExist: FnMut() -> FutExist, FutExist: Future<Output = Option<T>>, FCreate: FnOnce() -> FutCreate, FutCreate: Future<Output = Result<T, E>> {
         loop {
             match self.slot(key) {
-                StartSlot::Wait(rx) => match Self::wait(rx).await {
-                    Some(Ok(v)) => return Ok(StartOutcome::Reused(v)), Some(Err(e)) => return Err(e), None => continue
-                },
+                StartSlot::Wait(mut rx) => {
+                    let _ = rx.wait_for(Option::is_some).await;
+                    match rx.borrow().clone() { Some(Ok(v)) => return Ok(StartOutcome::Reused(v)), Some(Err(e)) => return Err(e), None => continue }
+                }
                 StartSlot::Leader(guard) => {
                     if let Some(v) = existing().await { guard.finish(Ok(v.clone())); return Ok(StartOutcome::Reused(v)); }
                     let res = create().await;

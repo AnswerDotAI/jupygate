@@ -1,6 +1,5 @@
 //! Jupyter kernel channels. Each reader yields decoded, channel-tagged messages directly from its socket.
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -14,9 +13,22 @@ use crate::session::{Msg, Session};
 const MAX_FRAME: usize = 1 << 30;
 const CLOSED: &str = "kernel channels closed";
 
-pub struct KernelChannels {
-    session: Arc<Session>, outs: HashMap<&'static str, PeerWriter>, closed: CancellationToken, hb_addr: String, hb: Mutex<Option<Dealer>>
+/// One of the four Jupyter kernel ZMQ channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel { Shell, Control, Stdin, IoPub }
+
+impl Channel {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::Shell => "shell", Self::Control => "control", Self::Stdin => "stdin", Self::IoPub => "iopub" }
+    }
 }
+
+pub struct KernelChannels {
+    session: Arc<Session>, shell: PeerWriter, control: PeerWriter, stdin: PeerWriter, closed: CancellationToken, hb_addr: String, hb: Mutex<Option<Dealer>>
+}
+
+/// Live channels, channel readers, and `kernel_info_reply` content from `KernelChannels::connect`.
+pub struct Connected { pub channels: Arc<KernelChannels>, pub readers: [ChannelRx; 4], pub info: Value }
 
 /// A reserved kernel channel. Its next message is staged before the first write can suspend.
 pub struct ChannelTx<'a> { channels: &'a KernelChannels, writer: zmtpmini::PeerSend<'a> }
@@ -29,14 +41,14 @@ impl ChannelTx<'_> {
 }
 
 /// A single kernel channel, first used to establish readiness, then handed to a mux pump.
-pub struct ChannelRx { pub name: &'static str, socket: ClientReader, session: Arc<Session>, closed: CancellationToken }
+pub struct ChannelRx { pub channel: Channel, socket: ClientReader, session: Arc<Session>, closed: CancellationToken }
 
 impl ChannelRx {
     pub async fn recv(&mut self) -> Result<Msg, String> {
         let read = async {
             loop {
                 let parts = self.socket.recv().await.map_err(|e| e.to_string())?;
-                if let Ok(message) = self.session.decode(parts) { return Ok(Msg { message, channel: self.name.into() }); }
+                if let Ok(message) = self.session.decode(parts) { return Ok(Msg { message, channel: self.channel.as_str().into() }); }
             }
         };
         self.closed.run_until_cancelled(read).await.ok_or(CLOSED)?
@@ -58,29 +70,30 @@ async fn connect_retry<T, F: Future<Output = zmtpmini::Result<T>>>(open: impl Fn
 }
 
 impl KernelChannels {
-    /// Connect the four channels, subscribe to IOPub, and wait for the kernel's info reply and live output subscription.
-    pub async fn connect(info: &kernmini::ConnectionInfo, username: &str) -> Result<(Arc<Self>, Vec<ChannelRx>, Value), String> {
+    /// Connect the four channels concurrently, subscribe to IOPub, and wait for the kernel's info reply and live output subscription.
+    pub async fn connect(info: &kernmini::ConnectionInfo, username: &str) -> Result<Connected, String> {
         let session = Arc::new(Session::new(info.key.as_bytes(), username));
         let closed = CancellationToken::new();
         let addr = |port| info.address(port).map_err(|e| e.to_string());
-        let reader = |name, socket| ChannelRx { name, socket, session: session.clone(), closed: closed.clone() };
-        let dealer = async |name, port| {
+        let reader = |channel, socket| ChannelRx { channel, socket, session: session.clone(), closed: closed.clone() };
+        let dealer = async |channel, port| {
             let addr = addr(port)?;
             let d = connect_retry(|| Dealer::connect(&addr, Some(session.id().as_bytes()))).await?;
             let (rx, tx) = d.with_max_frame(MAX_FRAME).split();
-            Ok::<_, String>((reader(name, rx), (name, tx)))
+            Ok::<_, String>((reader(channel, rx), tx))
         };
-        let (mut shell, shell_tx) = dealer("shell", info.shell_port).await?;
-        let (control, control_tx) = dealer("control", info.control_port).await?;
-        let (stdin, stdin_tx) = dealer("stdin", info.stdin_port).await?;
-        let addr_iopub = addr(info.iopub_port)?;
-        let mut sub = connect_retry(|| Sub::connect(&addr_iopub)).await?.with_max_frame(MAX_FRAME);
-        sub.subscribe(b"").await.map_err(|e| e.to_string())?;
-        let mut iopub = reader("iopub", sub.into_reader());
-        let outs = HashMap::from([shell_tx, control_tx, stdin_tx]);
-        let ch = Arc::new(Self { session, outs, closed, hb_addr: addr(info.hb_port)?, hb: Mutex::new(None) });
+        let iopub = async {
+            let addr = addr(info.iopub_port)?;
+            let mut sub = connect_retry(|| Sub::connect(&addr)).await?.with_max_frame(MAX_FRAME);
+            sub.subscribe(b"").await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(reader(Channel::IoPub, sub.into_reader()))
+        };
+        let ((mut shell, shell_tx), (control, control_tx), (stdin, stdin_tx), mut iopub) = tokio::try_join!(
+            dealer(Channel::Shell, info.shell_port), dealer(Channel::Control, info.control_port), dealer(Channel::Stdin, info.stdin_port), iopub
+        )?;
+        let ch = Arc::new(Self { session, shell: shell_tx, control: control_tx, stdin: stdin_tx, closed, hb_addr: addr(info.hb_port)?, hb: Mutex::new(None) });
         let info = wait_ready(&ch, &mut shell, &mut iopub).await?;
-        Ok((ch, vec![shell, control, stdin, iopub], info))
+        Ok(Connected { channels: ch, readers: [shell, control, stdin, iopub], info })
     }
 
     /// Stop pending reads and writes from this channel generation, including handles retained by a running request.
@@ -88,7 +101,9 @@ impl KernelChannels {
 
     /// Wait for the channel's writer before making an execution visible to other tasks.
     pub async fn sender(&self, channel: &str) -> Result<ChannelTx<'_>, String> {
-        let writer = self.outs.get(channel).ok_or_else(|| format!("no such channel {channel}"))?;
+        let writer = match channel {
+            "shell" => &self.shell, "control" => &self.control, "stdin" => &self.stdin, _ => return Err(format!("no such channel {channel}"))
+        };
         let writer = self.closed.run_until_cancelled(writer.reserve()).await.ok_or(CLOSED)?;
         Ok(ChannelTx { channels: self, writer })
     }

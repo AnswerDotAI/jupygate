@@ -18,30 +18,36 @@ impl EnvSpec {
         env_path("XDG_DATA_HOME").filter(|p| p.is_absolute()).or_else(|| env_path("HOME").map(|h| h.join(".local/share"))).map(|d| d.join(self.name))
     }
 
+    pub(crate) fn explicit_dir(&self, env_dir: Option<&Path>) -> Option<PathBuf> { env_dir.map(Path::to_path_buf).or_else(|| env_path(self.env_dir_var)) }
+
+    fn target(&self, env_dir: Option<&Path>) -> Result<PathBuf, String> {
+        let dir = self.explicit_dir(env_dir).or_else(|| self.data_dir().map(|d| d.join("env"))).ok_or("no environment directory or home configured")?;
+        std::path::absolute(dir).map_err(|e| e.to_string())
+    }
+
     fn python(&self) -> String { format!(">={}.{}", self.min_python.0, self.min_python.1) }
     fn owner(&self) -> String { format!("# managed by {}\n", self.name) }
     fn base_pins(&self, prefix: &Path) -> PathBuf { prefix.join("share").join(self.name).join("constraints.txt") }
 }
 
-#[derive(Clone, Default, Debug)]
-pub struct BootstrapOpts { pub myenv: bool, pub env_dir: Option<PathBuf>, pub base: Option<PathBuf> }
+#[derive(clap::Args, Clone, Default, Debug)]
+pub struct BootstrapOpts {
+    /// Skip managed Python environment setup.
+    #[arg(long, conflicts_with_all = ["env_dir", "base"])] pub myenv: bool,
+    /// Managed virtual environment directory.
+    #[arg(long, value_name = "DIR")] pub env_dir: Option<PathBuf>,
+    /// Prepared system Python prefix (`PREFIX/bin/python3` + constraints).
+    #[arg(long, value_name = "PREFIX")] pub base: Option<PathBuf>,
+}
 
-impl BootstrapOpts {
-    /// Read one of the bootstrap flags, or return false.
-    pub fn parse_flag(&mut self, flag: &str, val: crate::server::FlagValue<'_>) -> Result<bool, String> {
-        match flag {
-            "--myenv" => self.myenv = true, "--env-dir" => self.env_dir = Some(val()?.into()),
-            "--base" => self.base = Some(std::path::absolute(val()?).map_err(|e| e.to_string())?), _ => return Ok(false)
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn explicit_dir(&self, spec: &EnvSpec) -> Option<PathBuf> { self.env_dir.clone().or_else(|| env_path(spec.env_dir_var)) }
-
-    fn target(&self, spec: &EnvSpec) -> Result<PathBuf, String> {
-        let dir = self.explicit_dir(spec).or_else(|| spec.data_dir().map(|d| d.join("env"))).ok_or("no environment directory or home configured")?;
-        std::path::absolute(dir).map_err(|e| e.to_string())
-    }
+#[derive(clap::Args, Debug, Default)]
+pub struct SetupArgs {
+    /// Managed virtual environment directory to create or refresh.
+    #[arg(long, value_name = "DIR", conflicts_with = "system")] pub env_dir: Option<PathBuf>,
+    /// Install into system Python instead of a managed virtual environment.
+    #[arg(long)] pub system: bool,
+    /// Comma-separated installed packages to pin without reinstalling.
+    #[arg(long, value_name = "PKG,...", requires = "system")] pub protect: Option<String>,
 }
 
 pub(crate) fn env_path(k: &str) -> Option<PathBuf> { env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from) }
@@ -120,35 +126,44 @@ fn lock_env(dir: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
-/// Return the managed venv's constraints. Only explicit setup refreshes an existing installation.
-pub fn ensure_env(spec: &EnvSpec, dir: &Path, base: Option<&Path>, refresh: bool) -> Result<PathBuf, String> {
-    let pins = base.map(|b| spec.base_pins(b)).unwrap_or_else(|| dir.join(format!(".{}-constraints.txt", spec.name)));
-    if let Some(b) = base && !pins.is_file() { return Err(format!("{} is not a prepared {} base", b.display(), spec.name)); }
+fn has_venv(dir: &Path) -> bool { dir.join("bin/python").is_file() && dir.join("pyvenv.cfg").is_file() }
+fn has_ready_venv(dir: &Path) -> bool { has_venv(dir) && dir.join("bin/pip").is_file() }
+fn is_empty_dir(dir: &Path) -> Result<bool, String> { Ok(!dir.exists() || fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_none()) }
+fn broken_venv(dir: &Path) -> String { format!("broken venv at {}; move it aside and restart or choose a new --env-dir", dir.display()) }
 
-    let python = dir.join("bin/python");
+/// Ensure a thin venv layered over a prepared `--base` environment, returning its constraints path.
+pub fn ensure_base_env(spec: &EnvSpec, dir: &Path, base: &Path) -> Result<PathBuf, String> {
+    let pins = spec.base_pins(base);
+    if !pins.is_file() { return Err(format!("{} is not a prepared {} base", base.display(), spec.name)); }
+    if has_ready_venv(dir) { return Ok(pins); }
+    let _lock = lock_env(dir)?;
+    if has_ready_venv(dir) { return Ok(pins); }
+    if !is_empty_dir(dir)? { return Err(broken_venv(dir)); }
+    run(Command::new(base.join("bin/python3")).args(["-I", "-m", "venv", "--system-site-packages"]).arg(dir), None)?;
+    Ok(pins)
+}
+
+/// Return the managed venv's constraints. Only explicit setup refreshes an existing installation.
+pub fn ensure_managed_env(spec: &EnvSpec, dir: &Path, refresh: bool) -> Result<PathBuf, String> {
+    let pins = dir.join(format!(".{}-constraints.txt", spec.name));
     let owner = spec.owner();
-    let venv = || python.is_file() && dir.join("pyvenv.cfg").is_file();
-    let installed = || base.is_some() || fs::read_to_string(&pins).is_ok_and(|s| s.starts_with(&owner) && s != owner);
-    let ready = || (base.is_some() || !refresh) && venv() && dir.join("bin/pip").is_file() && installed();
+    let ready = || !refresh && has_ready_venv(dir) && fs::read_to_string(&pins).is_ok_and(|s| s.starts_with(&owner) && s != owner);
     if ready() { return Ok(pins); }
     let _lock = lock_env(dir)?;
     if ready() { return Ok(pins); }
-
-    let fresh = !dir.exists() || fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_none();
-    if !fresh && base.is_none() && !fs::read_to_string(&pins).is_ok_and(|s| s.starts_with(&owner)) {
-        return Err(format!("{} is not managed by {}; use --myenv or choose a new --env-dir", dir.display(), spec.name));
+    let fresh = is_empty_dir(dir)?;
+    if !fresh {
+        let Some(text) = fs::read_to_string(&pins).ok().filter(|s| s.starts_with(&owner)) else {
+            return Err(format!("{} is not managed by {}; use --myenv or choose a new --env-dir", dir.display(), spec.name));
+        };
+        if !has_venv(dir) || text != owner && !dir.join("bin/pip").is_file() { return Err(broken_venv(dir)); }
     }
-    if !fresh && (!venv() || installed() && !dir.join("bin/pip").is_file()) {
-        return Err(format!("broken venv at {}; move it aside and restart or choose a new --env-dir", dir.display()));
+    let bin = ensure_uv(uv_dir(spec).as_deref())?;
+    if fresh {
+        run(uv(&bin).args(["--python-preference", "system", "venv", "--system-site-packages", "--python", &spec.python()]).arg(dir), None)?;
+        crate::contents::atomic_write(&pins, owner.as_bytes()).map_err(|e| e.to_string())?;
     }
-    if let Some(b) = base { run(Command::new(b.join("bin/python3")).args(["-I", "-m", "venv", "--system-site-packages"]).arg(dir), None)?; } else {
-        let bin = ensure_uv(uv_dir(spec).as_deref())?;
-        if fresh {
-            run(uv(&bin).args(["--python-preference", "system", "venv", "--system-site-packages", "--python", &spec.python()]).arg(dir), None)?;
-            crate::contents::atomic_write(&pins, owner.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        provision(spec, &bin, &python, dir, &pins, "")?;
-    }
+    provision(spec, &bin, &dir.join("bin/python"), dir, &pins, "")?;
     Ok(pins)
 }
 
@@ -167,11 +182,14 @@ pub(crate) fn join_paths_unique(front: impl IntoIterator<Item = PathBuf>) -> Res
 /// Must only be called while the process is still single-threaded.
 pub unsafe fn init_cli(spec: &EnvSpec, opts: &BootstrapOpts) -> Result<(), String> {
     if opts.myenv { return Ok(()); }
-    let explicit = opts.explicit_dir(spec).is_some() || opts.base.is_some();
+    let explicit = spec.explicit_dir(opts.env_dir.as_deref()).is_some() || opts.base.is_some();
     if !explicit && (env_path("VIRTUAL_ENV").is_some() || env_path("CONDA_PREFIX").is_some()) { return Ok(()); }
     let resolved = (!explicit).then(|| env::args_os().next().and_then(|a| kernmini::resolve_program(Path::new(&a))).and_then(|p| venv_prefix(&p))).flatten();
     let (dir, pins, uv) = if let Some(v) = resolved { (v, None, None) } else {
-        let (dir, pins) = match opts.target(spec).and_then(|d| ensure_env(spec, &d, opts.base.as_deref(), false).map(|pins| (d, pins))) {
+        let ensure = |d: PathBuf| {
+            match opts.base.as_deref() { Some(b) => ensure_base_env(spec, &d, b), None => ensure_managed_env(spec, &d, false) }.map(|pins| (d, pins))
+        };
+        let (dir, pins) = match spec.target(opts.env_dir.as_deref()).and_then(ensure) {
             Ok(v) => v, Err(e) if explicit => return Err(format!("{}: Python setup failed: {e}", spec.name)),
             Err(e) => { eprintln!("{}: Python setup failed: {e}", spec.name); return Ok(()); }
         };
@@ -192,21 +210,10 @@ pub unsafe fn init_cli(spec: &EnvSpec, opts: &BootstrapOpts) -> Result<(), Strin
     Ok(())
 }
 
-pub fn run_setup(spec: &EnvSpec, args: &[String]) -> Result<i32, String> {
-    let usage = format!("usage: {} setup [--env-dir DIR | --system [--protect PKG,...]]", spec.name);
-    let mut opts = BootstrapOpts::default();
-    let (mut system, mut protect) = (false, String::new());
-    let mut it = args.iter().cloned();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--env-dir" => opts.env_dir = Some(it.next().ok_or_else(|| usage.clone())?.into()), "--system" => system = true,
-            "--protect" => protect = it.next().ok_or_else(|| usage.clone())?, "--help" | "-h" => { println!("{usage}"); return Ok(0); } _ => return Err(usage)
-        }
-    }
-    if system && opts.env_dir.is_some() || !system && !protect.is_empty() { return Err(usage); }
-    let path = if system { prepare_system(spec, &protect)? } else {
-        let dir = opts.target(spec)?;
-        ensure_env(spec, &dir, None, true)?;
+pub fn run_setup(spec: &EnvSpec, args: SetupArgs) -> Result<i32, String> {
+    let path = if args.system { prepare_system(spec, args.protect.as_deref().unwrap_or(""))? } else {
+        let dir = spec.target(args.env_dir.as_deref())?;
+        ensure_managed_env(spec, &dir, true)?;
         dir
     };
     println!("{}", path.display());
