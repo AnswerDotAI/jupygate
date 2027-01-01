@@ -210,7 +210,7 @@ impl Outputs {
         if self.dropped > 0 {
             let name = self.msgs.front().and_then(|m| m.content["name"].as_str()).unwrap_or("stdout");
             let marker = json!({"name": name, "text": format!("[{} bytes of output removed]\n", self.dropped)});
-            self.msgs.push_front(core.iopub_msg(&Map::new(), "stream", marker));
+            self.msgs.push_front(core.iopub("stream", marker));
         }
         self.msgs.into()
     }
@@ -327,7 +327,7 @@ impl MuxCore {
         };
         if self.transition(ChannelState::ChannelLost { reason: reason.into() }) {
             eprintln!("kernel {} {} failed: {error}", self.kid, rx.channel.as_str());
-            self.publish(&Map::new(), "execution_lost", json!({"error": reason}));
+            self.publish("execution_lost", json!({"error": reason}));
         }
     }
 
@@ -431,15 +431,13 @@ impl MuxCore {
         self.broadcast(msg);
     }
 
-    pub fn iopub_msg(&self, parent: &Map<String, Value>, kind: &str, content: Value) -> Msg {
-        Msg { message: kernmini::Message { parent_header: parent.clone(), ..self.session.message(kind, content, None) }, channel: "iopub".into() }
-    }
+    pub fn iopub(&self, kind: &str, content: Value) -> Msg { Msg::new(&self.session, "iopub", kind, content) }
 
-    pub fn publish(&self, parent: &Map<String, Value>, kind: &str, content: Value) { self.relay_iopub(&self.iopub_msg(parent, kind, content)); }
+    pub fn publish(&self, kind: &str, content: Value) { self.relay_iopub(&self.iopub(kind, content)); }
 
     pub fn synthesize_status(&self, state: &str) {
         if state == "dead" { self.transition(ChannelState::Dead); }
-        self.publish(&Map::new(), "status", json!({"execution_state": state}));
+        self.publish("status", json!({"execution_state": state}));
     }
 
     pub fn send_client(&self, session_id: &str, msg: &Msg) {
@@ -456,11 +454,11 @@ impl MuxCore {
     pub fn reject_execute_with(&self, request: &Msg, ename: &str, error: &str, iopub_error: bool, annotate: impl Fn(&mut Msg)) {
         self.error_reply(request, ename, error);
         if iopub_error {
-            let mut msg = self.iopub_msg(&request.header, "error", json!({"ename": ename, "evalue": error, "traceback": []}));
+            let mut msg = self.iopub("error", json!({"ename": ename, "evalue": error, "traceback": []})).parent(&request.header);
             annotate(&mut msg);
             self.relay_iopub(&msg);
         }
-        let mut idle = self.iopub_msg(&request.header, "status", json!({"execution_state": "idle"}));
+        let mut idle = self.iopub("status", json!({"execution_state": "idle"})).parent(&request.header);
         annotate(&mut idle);
         self.relay_iopub(&idle);
     }
@@ -494,7 +492,7 @@ impl MuxCore {
         let execute = msg.is_execute();
         if execute {
             self.mark_queued(msg.msg_id().into());
-            let mut queued = self.iopub_msg(&msg.header, "execute_queued", json!({}));
+            let mut queued = self.iopub("execute_queued", json!({})).parent(&msg.header);
             annotate_queued(&mut queued);
             self.relay_iopub(&queued);
         }

@@ -23,10 +23,10 @@ pub fn realpath(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Resolve a request path under the served root. Rejection is lexical: any `..` segment fails.
+/// Resolve a request path under the served root, stripping `.` segments. Rejection is lexical: any `..` segment fails.
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut p = root.to_path_buf();
-    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+    for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
         if seg == ".." { return Err("path escapes the served root".into()); }
         p.push(seg);
     }

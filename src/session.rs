@@ -12,6 +12,8 @@ impl Msg {
     pub fn new(session: &Session, channel: &str, msg_type: &str, content: Value) -> Self {
         Self { message: session.message(msg_type, content, None), channel: channel.into() }
     }
+    pub fn parent(mut self, header: &Map<String, Value>) -> Self { self.parent_header = header.clone(); self }
+    pub fn meta(mut self, key: &str, value: impl Into<Value>) -> Self { self.metadata.insert(key.into(), value.into()); self }
     pub fn is_execute(&self) -> bool { self.channel == "shell" && self.msg_type() == "execute_request" }
     pub fn is_output(&self) -> bool { matches!(self.msg_type(), "stream" | "display_data" | "execute_result" | "error") }
 }

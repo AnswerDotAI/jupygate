@@ -7,10 +7,8 @@ async fn aborted_reply_and_state_transitions_reconcile() {
     let core = MuxCore::new("jupygate");
     let mut request = Msg::new(&core.session, "shell", "execute_request", json!({}));
     let running = core.begin_collector(&mut request);
-    let mut reply = Msg::new(&core.session, "shell", "execute_reply", json!({"status": "aborted"}));
-    reply.parent_header = request.header.clone();
-    core.deliver_reply(reply);
-    core.publish(&request.header, "status", json!({"execution_state": "idle"}));
+    core.deliver_reply(Msg::new(&core.session, "shell", "execute_reply", json!({"status": "aborted"})).parent(&request.header));
+    core.relay_iopub(&core.iopub("status", json!({"execution_state": "idle"})).parent(&request.header));
     assert_eq!(running.collect(|_| true).await.unwrap_err(), ExecError::Aborted);
 
     assert_eq!(core.check_admission(), Err(ExecError::Restarting));
